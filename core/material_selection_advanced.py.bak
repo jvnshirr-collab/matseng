@@ -1,0 +1,654 @@
+"""
+Advanced material selection: 54-alloy database, multi-objective Ashby, MDS generation.
+"""
+from __future__ import annotations
+from dataclasses import dataclass, field
+from typing import Optional
+
+from core.exceptions import InvalidInputError, MaterialNotFoundError
+from core.logging import get_logger
+
+log = get_logger(__name__)
+
+
+@dataclass
+class AlloyData:
+    uns: str
+    name: str
+    family: str
+    yield_mpa: float
+    tensile_mpa: float
+    elongation_pct: float
+    density_kg_m3: float
+    elastic_modulus_gpa: float
+    thermal_conductivity_w_mk: float
+    max_service_temp_c: float
+    corrosion_rating: str   # A, B, C, D
+    relative_cost: float    # 1.0 = carbon steel baseline
+    weldability: str        # Excellent, Good, Fair, Poor
+    typical_applications: str
+
+
+@dataclass
+class SelectionResult:
+    alloys: list[AlloyData]
+    criteria_used: dict
+    total_candidates: int
+
+
+@dataclass
+class MDSReport:
+    uns: str
+    name: str
+    family: str
+    mechanical: dict
+    physical: dict
+    thermal: dict
+    corrosion: dict
+    fabrication: dict
+    applications: str
+    standards: list[str]
+
+
+# 54-alloy database
+MATERIAL_DB: dict[str, AlloyData] = {
+    # Carbon & low-alloy steels
+    "K02600": AlloyData("K02600", "ASTM A36", "Carbon Steel", 250, 400, 23, 7850, 200, 51, 400, "D", 1.0, "Excellent", "Structural steel"),
+    "K02501": AlloyData("K02501", "ASTM A516-70", "Carbon Steel", 260, 485, 21, 7850, 200, 51, 450, "D", 1.1, "Excellent", "Pressure vessels"),
+    "K03006": AlloyData("K03006", "ASTM A106-B", "Carbon Steel", 240, 415, 22, 7850, 200, 52, 425, "D", 1.0, "Excellent", "Piping"),
+    "K21590": AlloyData("K21590", "2.25Cr-1Mo (Gr 22)", "Cr-Mo Steel", 310, 515, 20, 7830, 210, 38, 595, "C", 2.5, "Good", "Reactors, high-temp piping"),
+    "K91560": AlloyData("K91560", "9Cr-1Mo-V (Gr 91)", "Cr-Mo Steel", 415, 585, 20, 7770, 215, 36, 650, "C", 3.0, "Fair", "Power plant, high-temp"),
+    "K11572": AlloyData("K11572", "1.25Cr-0.5Mo (Gr 11)", "Cr-Mo Steel", 275, 485, 22, 7840, 208, 40, 540, "C", 2.0, "Good", "Refinery, moderate temp"),
+    "K12047": AlloyData("K12047", "0.5Mo (SA-204-B)", "Mo Steel", 250, 450, 22, 7850, 200, 45, 480, "D", 1.5, "Good", "Moderate temp service"),
+    # Alloy steels
+    "G41400": AlloyData("G41400", "AISI 4140", "Alloy Steel", 690, 1020, 18, 7850, 205, 43, 400, "D", 1.8, "Fair", "Shafts, gears, bolts"),
+    "G43400": AlloyData("G43400", "AISI 4340", "Alloy Steel", 860, 1100, 15, 7850, 205, 38, 400, "D", 2.0, "Fair", "Landing gear, high-strength"),
+    "K93120": AlloyData("K93120", "Maraging 250", "Maraging Steel", 1700, 1800, 10, 8000, 186, 20, 400, "C", 8.0, "Good", "Aerospace, tooling"),
+    # Stainless steels - austenitic
+    "S30400": AlloyData("S30400", "304 SS", "Austenitic SS", 205, 515, 40, 7930, 193, 16, 815, "B", 3.0, "Excellent", "General purpose SS"),
+    "S31603": AlloyData("S31603", "316L SS", "Austenitic SS", 170, 485, 40, 7990, 193, 15, 815, "A", 4.0, "Excellent", "Chemical, marine, medical"),
+    "S31703": AlloyData("S31703", "317L SS", "Austenitic SS", 205, 515, 40, 7980, 193, 14, 815, "A", 5.0, "Good", "High-chloride chemical"),
+    "S32100": AlloyData("S32100", "321 SS", "Austenitic SS", 205, 515, 40, 7920, 193, 16, 815, "B", 3.5, "Good", "High-temp, stabilized"),
+    "S34700": AlloyData("S34700", "347 SS", "Austenitic SS", 205, 515, 40, 7920, 193, 16, 815, "B", 3.5, "Good", "High-temp, Nb stabilized"),
+    "S31254": AlloyData("S31254", "254 SMO (6Mo)", "Super Austenitic", 310, 650, 35, 8000, 195, 14, 400, "A", 8.0, "Good", "Seawater, aggressive"),
+    "N08904": AlloyData("N08904", "904L", "Super Austenitic", 220, 490, 35, 7950, 190, 12, 400, "A", 6.0, "Good", "Chemical processing"),
+    # Stainless steels - duplex
+    "S32205": AlloyData("S32205", "2205 Duplex", "Duplex SS", 450, 620, 25, 7800, 200, 15, 300, "A", 5.0, "Good", "Oil & gas, chemical"),
+    "S32750": AlloyData("S32750", "SAF 2507", "Super Duplex", 550, 800, 20, 7850, 200, 14, 300, "A", 7.0, "Fair", "Subsea, aggressive sour"),
+    "S32304": AlloyData("S32304", "2304 Lean Duplex", "Duplex SS", 400, 600, 25, 7800, 200, 16, 300, "B", 4.0, "Good", "Structural, moderate corrosion"),
+    # Stainless steels - martensitic / PH
+    "S41000": AlloyData("S41000", "410 SS", "Martensitic SS", 275, 480, 20, 7740, 200, 25, 650, "C", 2.5, "Fair", "Pumps, valves, turbines"),
+    "S17400": AlloyData("S17400", "17-4 PH", "PH SS", 1070, 1170, 10, 7810, 197, 18, 300, "C", 5.0, "Fair", "Aerospace, oil & gas"),
+    "S15500": AlloyData("S15500", "15-5 PH", "PH SS", 1000, 1070, 10, 7800, 197, 18, 300, "C", 5.5, "Fair", "Aerospace valves"),
+    # Nickel alloys
+    "N06625": AlloyData("N06625", "Inconel 625", "Nickel Alloy", 414, 827, 30, 8440, 208, 10, 980, "A", 12.0, "Good", "Extreme corrosion, high temp"),
+    "N07718": AlloyData("N07718", "Inconel 718", "Nickel Alloy", 1100, 1380, 12, 8190, 200, 11, 700, "A", 15.0, "Fair", "Aerospace, gas turbines"),
+    "N10276": AlloyData("N10276", "Hastelloy C-276", "Nickel Alloy", 355, 790, 40, 8890, 205, 10, 1090, "A", 14.0, "Good", "Most aggressive chemicals"),
+    "N06022": AlloyData("N06022", "Hastelloy C-22", "Nickel Alloy", 345, 785, 45, 8690, 205, 11, 1090, "A", 15.0, "Good", "Universal corrosion resist"),
+    "N08825": AlloyData("N08825", "Incoloy 825", "Nickel Alloy", 241, 586, 30, 8140, 196, 11, 540, "A", 8.0, "Good", "Sour gas, acid handling"),
+    "N08810": AlloyData("N08810", "Alloy 800H", "Nickel Alloy", 170, 450, 30, 7940, 196, 12, 900, "A", 9.0, "Good", "Reformer tubes, furnaces"),
+    "N06600": AlloyData("N06600", "Inconel 600", "Nickel Alloy", 240, 550, 30, 8470, 207, 15, 1100, "A", 10.0, "Good", "Nuclear, chemical"),
+    "N06601": AlloyData("N06601", "Inconel 601", "Nickel Alloy", 280, 620, 30, 8110, 207, 12, 1175, "A", 11.0, "Good", "High-temp oxidation"),
+    "N07725": AlloyData("N07725", "Inconel 725", "Nickel Alloy", 862, 1172, 20, 8310, 204, 11, 600, "A", 16.0, "Fair", "Subsea, sour high-strength"),
+    # Titanium alloys
+    "R56400": AlloyData("R56400", "Ti-6Al-4V", "Titanium Alloy", 880, 950, 14, 4430, 114, 7, 400, "A", 20.0, "Fair", "Aerospace, medical implants"),
+    "R50250": AlloyData("R50250", "CP Ti Grade 2", "Titanium", 275, 345, 20, 4510, 103, 17, 315, "A", 12.0, "Good", "Chemical, marine, heat exchangers"),
+    # Aluminum alloys
+    "A96061": AlloyData("A96061", "AA6061-T6", "Aluminum Alloy", 276, 310, 12, 2700, 69, 167, 200, "B", 2.0, "Good", "Structural, general purpose"),
+    "A97075": AlloyData("A97075", "AA7075-T651", "Aluminum Alloy", 503, 572, 11, 2810, 72, 130, 175, "C", 3.0, "Poor", "Aerospace, high-strength"),
+    "A92024": AlloyData("A92024", "AA2024-T351", "Aluminum Alloy", 345, 470, 20, 2780, 73, 121, 175, "C", 2.5, "Poor", "Aerospace fuselage"),
+    "A95083": AlloyData("A95083", "AA5083-H321", "Aluminum Alloy", 228, 317, 16, 2660, 71, 117, 200, "B", 2.0, "Good", "Marine, cryogenic"),
+    # Copper alloys
+    "C71500": AlloyData("C71500", "Cu-30Ni", "Copper Alloy", 170, 390, 35, 8900, 150, 29, 300, "A", 6.0, "Good", "Seawater piping, heat exchangers"),
+    "C36000": AlloyData("C36000", "Free-cutting Brass", "Copper Alloy", 124, 338, 53, 8500, 97, 115, 200, "C", 3.0, "Excellent", "Fittings, valves"),
+    # Cobalt alloys
+    "R30006": AlloyData("R30006", "Stellite 6", "Cobalt Alloy", 600, 900, 4, 8440, 210, 15, 800, "A", 25.0, "Fair", "Hardfacing, valve trim"),
+    # Zirconium
+    "R60702": AlloyData("R60702", "Zr 702", "Zirconium", 207, 379, 16, 6510, 99, 23, 350, "A", 30.0, "Fair", "HCl, H2SO4 equipment"),
+    # Cast irons
+    "F10008": AlloyData("F10008", "Gray Iron (Cl 30)", "Cast Iron", 0, 214, 0, 7150, 100, 46, 300, "D", 0.8, "Poor", "Pump casings, engine blocks"),
+    "F33100": AlloyData("F33100", "Ductile Iron 65-45-12", "Ductile Iron", 310, 448, 12, 7100, 169, 36, 350, "D", 1.0, "Fair", "Pipe, valves, fittings"),
+    # High-performance polymers (for completeness)
+    "PEEK":  AlloyData("PEEK", "PEEK", "Polymer", 100, 100, 50, 1300, 3.5, 0.25, 260, "A", 40.0, "Poor", "Seals, insulators, bearings"),
+    "PTFE":  AlloyData("PTFE", "PTFE (Teflon)", "Polymer", 15, 25, 300, 2150, 0.5, 0.25, 260, "A", 5.0, "Poor", "Gaskets, linings, seals"),
+    # Ceramics
+    "Al2O3": AlloyData("Al2O3", "Alumina (99.5%)", "Ceramic", 0, 300, 0, 3950, 380, 30, 1700, "A", 5.0, "Poor", "Wear parts, insulators"),
+    "SiC":   AlloyData("SiC", "Silicon Carbide", "Ceramic", 0, 400, 0, 3210, 410, 120, 1600, "A", 15.0, "Poor", "Extreme wear, heat exchangers"),
+    # Refractory metals
+    "R04200": AlloyData("R04200", "Nb (Niobium)", "Refractory", 105, 195, 30, 8570, 105, 54, 1500, "C", 35.0, "Fair", "Superconductors, reactors"),
+    "R05200": AlloyData("R05200", "Ta (Tantalum)", "Refractory", 170, 285, 40, 16650, 186, 57, 2000, "A", 50.0, "Fair", "Chemical equipment, electronics"),
+    # Tungsten carbide composites
+    "WC_Co": AlloyData("WC_Co", "WC-6%Co", "Cemented Carbide", 0, 1800, 0, 14950, 620, 80, 500, "B", 20.0, "Poor", "Cutting tools, wear parts"),
+    # Additional nickel alloys
+    "N06059": AlloyData("N06059", "Alloy 59", "Nickel Alloy", 350, 700, 40, 8600, 205, 11, 1000, "A", 16.0, "Good", "Chemical, pharmaceutical"),
+    "N08020": AlloyData("N08020", "Alloy 20", "Nickel Alloy", 241, 551, 30, 8080, 193, 12, 500, "A", 7.0, "Good", "Sulfuric acid service"),
+    "K93050": AlloyData("K93050", "Maraging 350", "Maraging Steel", 2200, 2400, 6, 8100, 186, 20, 400, "C", 12.0, "Fair", "Tooling, aerospace"),
+
+    # ── Carbon / HSLA / Structural ─────────────────────────────────────────────
+    "K11802": AlloyData("K11802", "ASTM A517 Gr.B", "HT Alloy Steel", 690, 795, 16, 7850, 205, 44, 400, "D", 2.2, "Fair", "High-strength pressure vessels, cranes"),
+    "K02803": AlloyData("K02803", "A572 Gr.50", "HSLA Steel", 345, 450, 21, 7850, 200, 50, 400, "D", 1.1, "Excellent", "Bridges, buildings, general structural"),
+    "K11430": AlloyData("K11430", "A572 Gr.65", "HSLA Steel", 450, 550, 17, 7850, 200, 48, 400, "D", 1.3, "Good", "High-strength structural"),
+    "K11538": AlloyData("K11538", "A588 Gr.A (Cor-Ten)", "Weathering Steel", 345, 485, 21, 7860, 200, 47, 350, "C", 1.4, "Good", "Bridges, architecture exposed to weather"),
+    "K12020": AlloyData("K12020", "SA-508 Gr.3 Cl.1", "Nuclear Vessel Steel", 345, 550, 18, 7850, 200, 42, 350, "D", 3.5, "Good", "Nuclear reactor pressure vessels"),
+    "K12539": AlloyData("K12539", "SA-533 Gr.B Cl.1", "Nuclear Vessel Plate", 345, 550, 18, 7850, 200, 42, 350, "D", 3.5, "Good", "Nuclear pressure vessel plate, LWR"),
+    "K21248": AlloyData("K21248", "HY-80", "High-Strength Alloy Steel", 550, 690, 20, 7850, 207, 40, 350, "C", 4.0, "Fair", "Naval submarines, armor plate"),
+    "K21900": AlloyData("K21900", "HY-100", "High-Strength Alloy Steel", 690, 795, 18, 7850, 207, 38, 350, "C", 4.5, "Fair", "Deep-submersible hulls, naval"),
+    "K11695": AlloyData("K11695", "A514 Gr.B (T-1)", "HT Alloy Steel", 690, 760, 18, 7850, 205, 44, 400, "D", 2.8, "Fair", "Heavy structural, cranes, mining"),
+    "G15260": AlloyData("G15260", "AISI 1526", "Mn Steel", 310, 550, 18, 7840, 200, 50, 400, "D", 1.2, "Good", "Piping, fasteners"),
+    "G30200": AlloyData("G30200", "AISI 302", "Austenitic SS", 205, 515, 40, 7930, 193, 16, 870, "B", 3.0, "Good", "Springs, screens, trim"),
+    # Pipeline steels
+    "K03014": AlloyData("K03014", "API 5L X52", "Pipeline Steel", 360, 455, 22, 7850, 206, 50, 400, "D", 1.3, "Excellent", "Gas/oil transmission pipelines"),
+    "K03018": AlloyData("K03018", "API 5L X60", "Pipeline Steel", 415, 520, 20, 7850, 207, 50, 400, "D", 1.4, "Excellent", "High-pressure gas transmission"),
+    "K03023": AlloyData("K03023", "API 5L X70", "Pipeline Steel", 485, 570, 18, 7850, 207, 49, 400, "D", 1.6, "Good", "High-strength gas pipelines"),
+    "K03028": AlloyData("K03028", "API 5L X80", "Pipeline Steel", 552, 620, 16, 7850, 207, 48, 400, "D", 1.9, "Good", "Ultra-high pressure, subsea"),
+
+    # ── Cr-Mo heat-resistant steels ────────────────────────────────────────────
+    "K41545": AlloyData("K41545", "SA-213 T5 (5Cr-0.5Mo)", "Cr-Mo Steel", 205, 415, 30, 7800, 210, 37, 650, "C", 2.0, "Fair", "Refinery furnace tubes"),
+    "K31835": AlloyData("K31835", "SA-387 Gr.5 (5Cr-0.5Mo)", "Cr-Mo Steel", 205, 415, 22, 7800, 210, 37, 650, "C", 2.0, "Fair", "Plate for refinery reactors"),
+    "K31830": AlloyData("K31830", "SA-213 T9 (9Cr-1Mo)", "Cr-Mo Steel", 275, 480, 22, 7770, 213, 36, 680, "C", 2.5, "Fair", "Refinery tubes, high-temp service"),
+    "K22103": AlloyData("K22103", "SA-335 P22 (2.25Cr-1Mo)", "Cr-Mo Steel", 310, 515, 20, 7830, 210, 38, 595, "C", 2.5, "Good", "Elevated temp piping and headers"),
+    "K90941": AlloyData("K90941", "SA-335 P92 (9Cr-2W)", "Cr-Mo-W Steel", 440, 620, 20, 7760, 216, 35, 650, "C", 4.0, "Fair", "USC power plant steam lines"),
+    "K11547": AlloyData("K11547", "SA-213 T11 (1.25Cr-0.5Mo)", "Cr-Mo Steel", 205, 415, 30, 7840, 208, 40, 580, "C", 1.8, "Good", "Boiler superheater tubes"),
+
+    # ── Austenitic stainless steels ────────────────────────────────────────────
+    "S30908": AlloyData("S30908", "309S SS", "Austenitic SS", 205, 515, 40, 7930, 200, 15, 1090, "B", 3.5, "Good", "High-temp oxidation, furnaces"),
+    "S31008": AlloyData("S31008", "310S SS", "Austenitic SS", 205, 515, 40, 7900, 200, 14, 1150, "B", 4.0, "Good", "Extreme high-temp, 1050°C continuous"),
+    "S31726": AlloyData("S31726", "317LMN SS", "Austenitic SS", 240, 550, 35, 7980, 193, 13, 870, "A", 5.5, "Good", "Pulp & paper, aggressive acid"),
+    "N08367": AlloyData("N08367", "AL-6XN (6% Mo)", "Super Austenitic", 310, 690, 35, 7990, 196, 12, 500, "A", 9.0, "Good", "Seawater, chloride-rich environments"),
+    "N08028": AlloyData("N08028", "Sanicro 28", "Super Austenitic", 240, 530, 35, 8000, 195, 11, 500, "A", 8.0, "Good", "Sulfuric/phosphoric acid service"),
+    "S32101": AlloyData("S32101", "LDX 2101 Lean Duplex", "Duplex SS", 450, 650, 30, 7800, 200, 17, 250, "B", 3.5, "Good", "Tanks, bridges — cost-effective duplex"),
+    "S32707": AlloyData("S32707", "2707 Hyper Duplex", "Duplex SS", 650, 900, 25, 7850, 200, 13, 300, "A", 10.0, "Fair", "Deep-water subsea, aggressive sour"),
+    "S43000": AlloyData("S43000", "430 SS", "Ferritic SS", 205, 450, 22, 7740, 200, 26, 870, "C", 2.0, "Good", "Automotive trim, interior"),
+    "S44004": AlloyData("S44004", "440C SS", "Martensitic SS", 1900, 1900, 2, 7750, 200, 24, 425, "C", 3.0, "Poor", "Bearings, cutlery, instruments"),
+    "S42000": AlloyData("S42000", "420 SS", "Martensitic SS", 415, 690, 18, 7740, 200, 25, 650, "C", 2.3, "Fair", "Surgical instruments, pump shafts"),
+    "S41500": AlloyData("S41500", "13-4 PH (CA-6NM)", "Martensitic SS", 760, 965, 15, 7800, 200, 24, 600, "C", 3.5, "Fair", "Hydro turbine runners, pump impellers"),
+    "S17700": AlloyData("S17700", "17-7 PH", "PH SS", 1170, 1310, 6, 7790, 204, 16, 300, "C", 5.5, "Poor", "Springs, aircraft parts"),
+    "S13800": AlloyData("S13800", "PH 13-8 Mo", "PH SS", 1380, 1450, 10, 7780, 197, 14, 300, "C", 7.0, "Poor", "Aerospace, H-treated high strength"),
+
+    # ── Nickel alloys extended ─────────────────────────────────────────────────
+    "N04400": AlloyData("N04400", "Monel 400", "Nickel Alloy", 240, 550, 35, 8830, 179, 22, 480, "A", 9.0, "Good", "Seawater, hydrofluoric acid"),
+    "N05500": AlloyData("N05500", "Monel K-500", "Nickel Alloy", 690, 1000, 20, 8440, 179, 17, 480, "A", 11.0, "Fair", "Marine shafting, pump impellers"),
+    "N06455": AlloyData("N06455", "Hastelloy C-4", "Nickel Alloy", 340, 760, 40, 8640, 206, 10, 1050, "A", 14.0, "Good", "Organic/inorganic acid, oxidising"),
+    "N10001": AlloyData("N10001", "Hastelloy B-3", "Nickel Alloy", 415, 930, 40, 9220, 214, 12, 540, "A", 13.0, "Good", "Reducing acid (HCl), HF up to 100°C"),
+    "N07001": AlloyData("N07001", "Waspaloy", "Nickel Superalloy", 1000, 1275, 15, 8190, 211, 11, 980, "A", 22.0, "Fair", "Gas turbine discs/blades"),
+    "N07080": AlloyData("N07080", "Nimonic 80A", "Nickel Superalloy", 700, 1100, 20, 8190, 221, 11, 950, "A", 18.0, "Fair", "Turbine blades, exhaust valves"),
+    "N06230": AlloyData("N06230", "Haynes 230", "Nickel Alloy", 415, 860, 45, 8970, 211, 9, 1100, "A", 20.0, "Good", "Combustion systems, heat exchangers"),
+    "N06002": AlloyData("N06002", "Hastelloy X", "Nickel Alloy", 360, 785, 40, 8220, 205, 9, 1200, "A", 17.0, "Good", "Jet engines, furnace hardware"),
+    "N08031": AlloyData("N08031", "Alloy 31 (Nicrofer)", "Nickel Alloy", 310, 650, 40, 8030, 196, 12, 700, "A", 12.0, "Good", "Phosphoric/sulfuric acid service"),
+    "N06985": AlloyData("N06985", "Hastelloy G-30", "Nickel Alloy", 310, 690, 40, 8220, 205, 10, 700, "A", 13.0, "Good", "Phosphoric acid, flue gas desulfurisation"),
+    "N08135": AlloyData("N08135", "Alloy 33 (Cronifer)", "Nickel Alloy", 350, 680, 40, 7990, 195, 13, 600, "A", 11.0, "Good", "Mixed acid, flue gas scrubbing"),
+    "N08810": AlloyData("N08810", "Alloy 800 (HR)", "Nickel Alloy", 150, 420, 30, 7940, 196, 12, 815, "A", 8.5, "Good", "Moderate temp, carburising environments"),
+    "N10665": AlloyData("N10665", "Hastelloy B-2", "Nickel Alloy", 390, 880, 40, 9220, 214, 12, 540, "A", 13.0, "Good", "Reducing acid service (HCl)"),
+    "N06045": AlloyData("N06045", "Alloy 45TM (Nicrofer 4823)", "Nickel Alloy", 250, 590, 40, 8150, 196, 11, 1100, "A", 15.0, "Good", "High-temp petrochemical furnaces"),
+
+    # ── Titanium alloys ────────────────────────────────────────────────────────
+    "R50250": AlloyData("R50250", "CP Ti Grade 2", "Titanium", 275, 345, 20, 4510, 103, 17, 315, "A", 12.0, "Good", "Chemical equipment, marine, heat exchangers"),
+    "R50120": AlloyData("R50120", "CP Ti Grade 1", "Titanium", 170, 240, 24, 4510, 103, 16, 280, "A", 11.0, "Good", "Extreme corrosion, medical, desalination"),
+    "R54521": AlloyData("R54521", "Ti-6Al-2Sn-4Zr-2Mo", "Titanium Alloy", 890, 970, 10, 4540, 114, 8, 450, "A", 30.0, "Poor", "High-temp aerospace, compressor blades"),
+    "R58640": AlloyData("R58640", "Ti-15-3 (Beta C)", "Beta Titanium", 1000, 1100, 12, 4760, 103, 8, 350, "A", 35.0, "Poor", "Springs, fasteners, high-strength aerospace"),
+    "R56323": AlloyData("R56323", "Ti-3Al-8V-6Cr-4Mo-4Zr", "Beta Titanium", 1000, 1100, 10, 4820, 105, 7, 350, "A", 32.0, "Poor", "Deep-well tubing, high-strength marine"),
+    "R56210": AlloyData("R56210", "Ti-10-2-3", "Beta Titanium", 1050, 1150, 8, 4650, 107, 7, 300, "A", 28.0, "Poor", "Airframe forgings, structural components"),
+
+    # ── Aluminium alloys ───────────────────────────────────────────────────────
+    "A92014": AlloyData("A92014", "AA2014-T6", "Aluminum Alloy", 415, 485, 13, 2800, 73, 154, 175, "C", 2.5, "Poor", "Forgings, aircraft fittings"),
+    "A92219": AlloyData("A92219", "AA2219-T87", "Aluminum Alloy", 393, 476, 10, 2840, 73, 116, 175, "C", 2.8, "Poor", "Cryogenic tanks, aerospace welds"),
+    "A93003": AlloyData("A93003", "AA3003-H14", "Aluminum Alloy", 145, 150, 8, 2730, 70, 163, 180, "B", 1.5, "Good", "Cookware, chemical equipment, tanks"),
+    "A95052": AlloyData("A95052", "AA5052-H32", "Aluminum Alloy", 193, 228, 12, 2680, 70, 138, 200, "B", 1.8, "Excellent", "Marine, pressure vessels, weld structure"),
+    "A95086": AlloyData("A95086", "AA5086-H116", "Aluminum Alloy", 207, 276, 10, 2660, 71, 126, 200, "B", 2.0, "Excellent", "Marine hulls, cryogenic, bridges"),
+    "A96082": AlloyData("A96082", "AA6082-T6", "Aluminum Alloy", 260, 310, 10, 2710, 70, 170, 200, "B", 2.0, "Good", "Structural, offshore, transport"),
+    "A97050": AlloyData("A97050", "AA7050-T7451", "Aluminum Alloy", 462, 517, 11, 2830, 72, 157, 150, "C", 3.2, "Poor", "Thick plate, fuselage, upper wing"),
+    "A97068": AlloyData("A97068", "AA7068-T6511", "Aluminum Alloy", 620, 680, 10, 2850, 72, 130, 150, "C", 3.5, "Poor", "Highest-strength Al, aerospace structure"),
+
+    # ── Copper alloys extended ─────────────────────────────────────────────────
+    "C10200": AlloyData("C10200", "ETP Copper (C102)", "Copper Alloy", 69, 220, 45, 8940, 120, 390, 200, "A", 5.0, "Excellent", "Electrical conductors, bus bars"),
+    "C70600": AlloyData("C70600", "Cu-10Ni (90-10)", "Copper Alloy", 105, 305, 30, 8900, 155, 40, 300, "A", 5.0, "Good", "Seawater piping, condensers"),
+    "C44300": AlloyData("C44300", "Admiralty Brass", "Copper Alloy", 124, 372, 40, 8530, 101, 109, 200, "B", 3.5, "Good", "Heat exchangers, condenser tubes"),
+    "C61400": AlloyData("C61400", "Aluminum Bronze (D)", "Copper Alloy", 221, 517, 30, 7780, 117, 59, 350, "A", 5.5, "Good", "Marine fittings, seawater pumps"),
+    "C63200": AlloyData("C63200", "Ni-Al Bronze (CA632)", "Copper Alloy", 275, 620, 15, 7640, 124, 42, 400, "A", 7.0, "Good", "Propellers, valves, marine pumps"),
+    "C65100": AlloyData("C65100", "Low-Si Bronze", "Copper Alloy", 105, 275, 35, 8750, 110, 58, 200, "B", 4.0, "Good", "Fasteners, bearings, springs"),
+    "C68700": AlloyData("C68700", "Aluminum Brass", "Copper Alloy", 131, 414, 35, 8330, 103, 96, 200, "B", 4.5, "Good", "Condenser tubes, heat exchangers"),
+    "C95400": AlloyData("C95400", "Al Bronze (Grade C)", "Copper Alloy", 241, 586, 12, 7450, 110, 59, 350, "A", 5.0, "Good", "Wear plates, valve bodies"),
+    "C17200": AlloyData("C17200", "Beryllium Copper (CDA 172)", "Copper Alloy", 1100, 1300, 3, 8250, 131, 105, 200, "B", 20.0, "Poor", "Springs, contacts, non-sparking tools"),
+    "C86300": AlloyData("C86300", "High-Mn Bronze", "Copper Alloy", 330, 724, 20, 8300, 103, 36, 250, "B", 5.5, "Fair", "Gears, worm wheels, marine"),
+
+    # ── Tool steels ────────────────────────────────────────────────────────────
+    "T20813": AlloyData("T20813", "H13 (AISI H13)", "Tool Steel", 1380, 1590, 8, 7760, 215, 25, 600, "C", 6.0, "Poor", "Hot work dies, extrusion, forging"),
+    "T30402": AlloyData("T30402", "D2 (AISI D2)", "Tool Steel", 1550, 2000, 2, 7700, 210, 20, 400, "C", 7.0, "Poor", "Cold work dies, punches, shear blades"),
+    "T11302": AlloyData("T11302", "M2 (AISI M2)", "Tool Steel", 1860, 2070, 2, 8100, 220, 24, 550, "C", 8.0, "Poor", "High-speed cutting, drills, taps"),
+    "T41906": AlloyData("T41906", "S7 (AISI S7)", "Tool Steel", 1100, 1500, 8, 7720, 207, 29, 400, "C", 5.0, "Poor", "Shock-resistant tools, punches, chisels"),
+
+    # ── Magnesium alloys ───────────────────────────────────────────────────────
+    "M11310": AlloyData("M11310", "AZ31B", "Magnesium Alloy", 200, 260, 15, 1770, 45, 77, 150, "D", 1.5, "Fair", "Aircraft skins, satellite parts, phone cases"),
+    "M11916": AlloyData("M11916", "AZ91D", "Magnesium Alloy", 160, 230, 3, 1810, 45, 72, 120, "D", 1.0, "Poor", "Die cast automotive, electronics housings"),
+    "M16600": AlloyData("M16600", "ZK60A", "Magnesium Alloy", 265, 320, 11, 1830, 44, 113, 150, "D", 2.5, "Fair", "Forgings, extrusions, aerospace"),
+
+    # ── Other specialty alloys ─────────────────────────────────────────────────
+    "R30035": AlloyData("R30035", "MP35N (Co-Ni-Cr-Mo)", "Cobalt Alloy", 1930, 2070, 8, 8430, 228, 12, 500, "A", 40.0, "Poor", "Medical implants, springs, fasteners"),
+    "R30188": AlloyData("R30188", "Haynes 188 (L-605)", "Cobalt Alloy", 450, 950, 45, 9130, 232, 10, 1100, "A", 35.0, "Poor", "Gas turbine combustors, nozzles"),
+    "N06690": AlloyData("N06690", "Inconel 690", "Nickel Alloy", 290, 655, 30, 8190, 211, 12, 980, "A", 14.0, "Good", "Nuclear steam generators, furnace"),
+    "N07750": AlloyData("N07750", "Inconel X-750", "Nickel Superalloy", 690, 1100, 20, 8280, 214, 12, 815, "A", 16.0, "Fair", "Gas turbine parts, springs, bolts"),
+    "N09925": AlloyData("N09925", "Incoloy 925", "Nickel Alloy", 690, 1030, 20, 8140, 197, 10, 600, "A", 13.0, "Fair", "Subsea wellheads, completion tools"),
+    "N07716": AlloyData("N07716", "Inconel 716 (modified 718)", "Nickel Alloy", 1000, 1250, 15, 8220, 205, 11, 650, "A", 18.0, "Fair", "Offshore fasteners, down-hole tools"),
+    "S31254": AlloyData("S31254", "254 SMO (6Mo+N)", "Super Austenitic", 310, 650, 35, 8000, 195, 14, 450, "A", 8.5, "Good", "Seawater, bleach plants, desalination"),
+    "N06617": AlloyData("N06617", "Alloy 617 (Inconel 617)", "Nickel Superalloy", 415, 855, 40, 8360, 211, 14, 1100, "A", 22.0, "Good", "Ultra-high temp, reformers, gas turbines"),
+    "N07500": AlloyData("N07500", "Udimet 500", "Nickel Superalloy", 970, 1280, 15, 8030, 207, 12, 1000, "A", 28.0, "Poor", "Gas turbine vanes, blades"),
+    "R56400": AlloyData("R56400", "Ti-6Al-4V (Grade 23, ELI)", "Titanium Alloy", 795, 860, 15, 4430, 114, 7, 400, "A", 25.0, "Fair", "Medical implants, bone screws"),
+    "N08800": AlloyData("N08800", "Alloy 800", "Nickel Alloy", 170, 420, 30, 7940, 196, 12, 815, "A", 8.0, "Good", "Heat exchangers, chemical carburising"),
+    "S32906": AlloyData("S32906", "DP28W (Duplex)", "Duplex SS", 630, 900, 20, 7800, 200, 15, 250, "A", 8.5, "Fair", "Subsea, sour gas, deep-water umbilicals"),
+    "S32520": AlloyData("S32520", "UR52N+ (Super Duplex)", "Duplex SS", 550, 800, 25, 7800, 200, 14, 300, "A", 8.0, "Fair", "Offshore, seawater, aggressive brines"),
+    "N08926": AlloyData("N08926", "25-6Mo (Cronifer 1925 hMo)", "Super Austenitic", 295, 650, 35, 8020, 196, 12, 450, "A", 10.0, "Good", "Chemical processing, aggressive brines"),
+    "K92571": AlloyData("K92571", "300M", "Ultra-High-Strength Steel", 1650, 1900, 8, 7850, 205, 35, 350, "D", 8.0, "Poor", "Landing gear, high-strength aerospace"),
+    "K24728": AlloyData("K24728", "AerMet 100", "Ultra-High-Strength Steel", 1700, 1965, 14, 7870, 193, 22, 350, "D", 12.0, "Poor", "Arrest crack, landing gear, armor"),
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # EXPANSION BLOCK — Target 600 alloys
+    # ══════════════════════════════════════════════════════════════════════════
+
+    # ── Carbon & pressure-vessel steels ────────────────────────────────────────
+    "K01200": AlloyData("K01200", "ASTM A283 Gr.C", "Carbon Steel", 205, 380, 25, 7850, 200, 52, 370, "D", 0.9, "Excellent", "Low-pressure storage tanks, general structures"),
+    "K01800": AlloyData("K01800", "ASTM A285 Gr.C", "Carbon Steel", 190, 380, 27, 7850, 200, 52, 370, "D", 0.9, "Excellent", "Low-pressure unfired pressure vessels"),
+    "K02400": AlloyData("K02400", "ASTM A299 Gr.A", "Carbon Steel", 275, 515, 19, 7850, 200, 51, 400, "D", 1.1, "Good", "Pressure vessels, boilers"),
+    "K12021": AlloyData("K12021", "ASTM A302 Gr.B (Mn-Mo)", "Alloy Steel", 310, 550, 18, 7850, 200, 43, 450, "D", 1.5, "Good", "Heavy-wall pressure vessels, nuclear"),
+    "K02501": AlloyData("K02501", "ASTM A515 Gr.70", "Carbon Steel", 260, 485, 17, 7850, 200, 51, 400, "D", 1.0, "Good", "Elevated temp unfired pressure vessels"),
+    "K02600": AlloyData("K02600", "ASTM A36", "Carbon Steel", 250, 400, 23, 7850, 200, 52, 370, "D", 1.0, "Excellent", "General structural, weldable"),
+    "K03006": AlloyData("K03006", "ASTM A106 Gr.B", "Carbon Steel", 240, 415, 30, 7850, 200, 50, 425, "D", 1.1, "Excellent", "High-temp service piping, seamless"),
+    "K02701": AlloyData("K02701", "ASTM A350 LF2 Cl.1", "Carbon Steel", 250, 485, 22, 7850, 200, 50, 340, "D", 1.6, "Good", "Low-temp flanges and fittings to -46C"),
+    "K31718": AlloyData("K31718", "ASTM A350 LF3 (3.5%Ni)", "Alloy Steel", 275, 490, 22, 7850, 205, 36, 340, "D", 2.2, "Good", "Cryogenic flanges to -101C"),
+    "K12043": AlloyData("K12043", "ASTM A662 Gr.C", "Carbon Steel", 275, 495, 23, 7850, 200, 50, 370, "D", 1.3, "Good", "Low-temp pressure vessels, notch tough"),
+    "K02100": AlloyData("K02100", "SA-178 Gr.C (boiler tube)", "Carbon Steel", 240, 415, 30, 7850, 200, 51, 425, "D", 1.0, "Excellent", "Boiler water-wall and superheater tubes"),
+    "K01502": AlloyData("K01502", "SA-179 (heat exch tubes)", "Carbon Steel", 165, 325, 35, 7850, 200, 51, 400, "D", 1.0, "Excellent", "Low-temp heat exchanger and condenser tubes"),
+    "K01201": AlloyData("K01201", "SA-192 (boiler tubes)", "Carbon Steel", 180, 325, 35, 7850, 200, 52, 425, "D", 1.0, "Excellent", "High-pressure boiler tubes, seamless"),
+    "K03501": AlloyData("K03501", "SA-210 Gr.C", "Carbon Steel", 275, 485, 30, 7850, 200, 50, 425, "D", 1.1, "Excellent", "Boiler and superheater tubes"),
+    "K12047": AlloyData("K12047", "SA-204 Gr.B (0.5Mo)", "Mo Steel", 262, 485, 22, 7850, 205, 44, 450, "D", 1.4, "Good", "Intermediate-temp pressure vessels"),
+    "K11646": AlloyData("K11646", "SA-387 Gr.12 (1Cr-0.5Mo)", "Cr-Mo Steel", 220, 415, 22, 7850, 207, 41, 560, "C", 1.7, "Good", "Elevated temp pressure vessel plate"),
+    "K11562": AlloyData("K11562", "SA-213 T2 (0.5Cr-0.5Mo)", "Cr-Mo Steel", 205, 415, 30, 7840, 207, 42, 560, "C", 1.6, "Good", "Elevated temp boiler tubes"),
+    "K11572": AlloyData("K11572", "SA-335 P11 (1.25Cr-0.5Mo)", "Cr-Mo Steel", 205, 415, 30, 7840, 208, 40, 580, "C", 1.8, "Good", "Elevated temp piping"),
+    "K21590": AlloyData("K21590", "SA-335 P22 alt (2.25Cr-1Mo)", "Cr-Mo Steel", 310, 515, 20, 7830, 210, 38, 595, "C", 2.5, "Good", "High-temp steam piping headers"),
+    "K91560": AlloyData("K91560", "SA-335 P91 (9Cr-1Mo-V)", "Cr-Mo Steel", 415, 585, 20, 7760, 216, 35, 650, "C", 3.5, "Fair", "USC boiler main steam lines"),
+    "K12042": AlloyData("K12042", "SA-508 Gr.3 Cl.2 (Ni-Cr-Mo)", "Alloy Steel", 380, 585, 16, 7850, 200, 42, 350, "D", 3.8, "Good", "Heavy nuclear forgings"),
+    "K11630": AlloyData("K11630", "SA-737 Gr.B (HSLA PV)", "HSLA Steel", 310, 485, 22, 7850, 200, 50, 370, "D", 1.5, "Good", "High-strength pressure vessel plate"),
+    "K11908": AlloyData("K11908", "SA-737 Gr.C", "HSLA Steel", 380, 515, 22, 7850, 200, 49, 370, "D", 1.7, "Good", "High-strength PV plate, quenched"),
+    "K12000": AlloyData("K12000", "ASTM A724 Gr.A", "HT Alloy Steel", 620, 690, 18, 7850, 205, 44, 370, "D", 2.5, "Fair", "Quenched thick pressure vessel plate"),
+    "K11997": AlloyData("K11997", "ASTM A724 Gr.C", "HT Alloy Steel", 690, 795, 16, 7850, 205, 43, 370, "D", 2.8, "Fair", "Heavy Q&T PV plate"),
+    "K11534": AlloyData("K11534", "ASTM A242 Gr.1 (HSLA)", "Weathering Steel", 315, 480, 21, 7860, 200, 47, 345, "C", 1.5, "Good", "Outdoor structural, bridges"),
+    "K11430b": AlloyData("K11430b", "ASTM A572 Gr.60", "HSLA Steel", 415, 520, 18, 7850, 200, 49, 400, "D", 1.2, "Good", "Structural, bridges, construction"),
+    "K11523": AlloyData("K11523", "ASTM A656 Gr.80", "HSLA Steel", 552, 620, 15, 7850, 200, 49, 370, "D", 1.6, "Fair", "Truck frames, cranes, structural"),
+    "K12371": AlloyData("K12371", "ASTM A992 (W-shapes)", "Carbon Steel", 345, 450, 21, 7850, 200, 50, 370, "D", 1.1, "Excellent", "Wide-flange structural beams"),
+    "K02503": AlloyData("K02503", "API 5L X42", "Pipeline Steel", 290, 415, 24, 7850, 206, 51, 400, "D", 1.2, "Excellent", "Low-pressure gas/oil pipelines"),
+    "K03011": AlloyData("K03011", "API 5L X46", "Pipeline Steel", 315, 435, 23, 7850, 206, 51, 400, "D", 1.25, "Excellent", "Gas transmission pipelines"),
+    "K03020": AlloyData("K03020", "API 5L X56", "Pipeline Steel", 385, 490, 21, 7850, 206, 50, 400, "D", 1.35, "Good", "Medium-pressure pipelines"),
+    "K03032": AlloyData("K03032", "API 5L X100", "Pipeline Steel", 690, 760, 12, 7850, 207, 48, 400, "D", 2.5, "Fair", "Ultra-high-pressure gas pipelines"),
+
+    # ── Alloy/engineering steels ───────────────────────────────────────────────
+    "G41300": AlloyData("G41300", "AISI 4130 (Cr-Mo)", "Alloy Steel", 435, 670, 25, 7850, 205, 42, 430, "D", 1.8, "Good", "Aircraft structure, pressure vessels, tubing"),
+    "G41350": AlloyData("G41350", "AISI 4135", "Alloy Steel", 520, 760, 20, 7850, 205, 42, 430, "D", 1.9, "Good", "Gears, shafts, bolts"),
+    "G41450": AlloyData("G41450", "AISI 4145", "Alloy Steel", 655, 860, 18, 7850, 205, 42, 430, "D", 2.0, "Fair", "Heavy equipment shafts, drill collars"),
+    "G41500": AlloyData("G41500", "AISI 4150", "Alloy Steel", 710, 930, 16, 7850, 205, 41, 430, "D", 2.1, "Fair", "High-strength shafts, rock bits"),
+    "G51200": AlloyData("G51200", "AISI 5120 (Cr case-harden)", "Alloy Steel", 400, 620, 22, 7850, 205, 46, 400, "D", 1.7, "Good", "Case-hardened gears, camshafts"),
+    "G51300": AlloyData("G51300", "AISI 5130", "Alloy Steel", 435, 670, 22, 7850, 205, 46, 400, "D", 1.7, "Good", "Gears, axles, machine parts"),
+    "G51400": AlloyData("G51400", "AISI 5140 (Cr)", "Alloy Steel", 490, 760, 20, 7850, 205, 46, 400, "D", 1.8, "Fair", "Automotive springs, gears"),
+    "G51500": AlloyData("G51500", "AISI 5150", "Alloy Steel", 550, 830, 18, 7850, 205, 46, 400, "D", 1.9, "Fair", "Heavy springs, torsion bars"),
+    "G61500": AlloyData("G61500", "AISI 6150 (Cr-V)", "Alloy Steel", 620, 830, 20, 7850, 208, 44, 430, "D", 2.2, "Fair", "Springs, gears, aircraft parts"),
+    "G86170": AlloyData("G86170", "AISI 8617 (Ni-Cr-Mo)", "Alloy Steel", 415, 620, 22, 7850, 205, 42, 430, "D", 1.9, "Good", "Case-hardened gears, cams"),
+    "G86300": AlloyData("G86300", "AISI 8630", "Alloy Steel", 520, 760, 22, 7850, 205, 42, 430, "D", 2.0, "Good", "Weld structure, flanges, valves"),
+    "G86400": AlloyData("G86400", "AISI 8640", "Alloy Steel", 620, 860, 18, 7850, 205, 42, 430, "D", 2.1, "Fair", "Gears, shafts, connecting rods"),
+    "G86450": AlloyData("G86450", "AISI 8645", "Alloy Steel", 690, 930, 16, 7850, 205, 42, 430, "D", 2.2, "Fair", "High-strength shafts, bolts"),
+    "G87400": AlloyData("G87400", "AISI 8740 (Ni-Cr-Mo)", "Alloy Steel", 655, 930, 16, 7850, 205, 41, 430, "D", 2.2, "Fair", "Aircraft landing gear, high-strength bolts"),
+    "G93100": AlloyData("G93100", "AISI 9310 (Ni-Cr-Mo case)", "Alloy Steel", 520, 760, 20, 7850, 200, 40, 430, "D", 2.5, "Good", "Case-hardened aerospace gears"),
+    "G94171": AlloyData("G94171", "AISI 94B17 (Ni-Cr-Mo-B)", "Alloy Steel", 450, 690, 22, 7850, 205, 42, 430, "D", 2.0, "Good", "Case-hardened gears, deep-hardening"),
+    "K11510": AlloyData("K11510", "AISI 4720 (Ni-Cr-Mo)", "Alloy Steel", 470, 690, 22, 7850, 205, 42, 430, "D", 2.0, "Good", "Case-hardening, heavy gears"),
+    "K22950": AlloyData("K22950", "AISI 9840 (Ni-Cr-Mo)", "Alloy Steel", 620, 860, 16, 7850, 205, 41, 430, "D", 2.3, "Fair", "Heavy-duty shafts, couplings"),
+
+    # ── Additional stainless — austenitic ─────────────────────────────────────
+    "S20100": AlloyData("S20100", "201 SS (Cr-Mn-N)", "Austenitic SS", 310, 655, 40, 7870, 197, 16, 870, "C", 1.8, "Good", "Lower Ni substitute for 304, utensils"),
+    "S20200": AlloyData("S20200", "202 SS (Cr-Mn-Ni)", "Austenitic SS", 310, 620, 40, 7860, 197, 16, 870, "C", 1.9, "Good", "Cookware, automotive trim, structural"),
+    "S30100": AlloyData("S30100", "301 SS", "Austenitic SS", 205, 515, 40, 7900, 193, 16, 870, "B", 2.5, "Good", "Springs, rail cars, aircraft"),
+    "S30200": AlloyData("S30200", "302 SS", "Austenitic SS", 205, 515, 40, 7930, 193, 16, 870, "B", 2.8, "Good", "Food equipment, springs, wire"),
+    "S30300": AlloyData("S30300", "303 SS (free-machining)", "Austenitic SS", 200, 500, 35, 7900, 193, 16, 870, "C", 2.7, "Poor", "Screw machine parts, nuts, bolts"),
+    "S30409": AlloyData("S30409", "304H SS (high carbon)", "Austenitic SS", 205, 515, 40, 7930, 193, 16, 870, "B", 3.2, "Good", "High-temp service, boiler headers"),
+    "S30451": AlloyData("S30451", "304N SS (nitrogen)", "Austenitic SS", 275, 550, 35, 7930, 193, 16, 870, "B", 3.3, "Good", "Higher strength 304 variant"),
+    "S30500": AlloyData("S30500", "305 SS", "Austenitic SS", 170, 480, 40, 7930, 193, 16, 870, "B", 3.0, "Good", "Deep drawing, spinning, cold forming"),
+    "S31600": AlloyData("S31600", "316 SS", "Austenitic SS", 210, 515, 40, 7990, 193, 14, 870, "A", 3.8, "Good", "Marine, chemical, pharma — standard Mo grade"),
+    "S31609": AlloyData("S31609", "316H SS (high carbon)", "Austenitic SS", 210, 515, 35, 7990, 193, 14, 900, "A", 3.9, "Good", "High-temp service above 600C"),
+    "S31635": AlloyData("S31635", "316Ti SS (Ti-stabilised)", "Austenitic SS", 205, 515, 35, 7990, 193, 14, 870, "A", 4.1, "Good", "Sensitisation-resistant, weld structures"),
+    "S31651": AlloyData("S31651", "316N SS (nitrogen)", "Austenitic SS", 275, 550, 35, 7990, 193, 14, 870, "A", 4.0, "Good", "Higher strength 316 variant"),
+    "S31700": AlloyData("S31700", "317 SS (3% Mo)", "Austenitic SS", 205, 515, 35, 7980, 193, 14, 870, "A", 4.5, "Good", "Higher Mo for aggressive chloride/acid"),
+    "S31703": AlloyData("S31703", "317L SS", "Austenitic SS", 205, 515, 35, 7980, 193, 14, 870, "A", 4.5, "Good", "Low C version of 317, weld without anneal"),
+    "S32109": AlloyData("S32109", "321H SS", "Austenitic SS", 205, 515, 35, 7920, 193, 16, 900, "B", 3.6, "Good", "High-temp boiler/heat exchanger over 600C"),
+    "S34709": AlloyData("S34709", "347H SS", "Austenitic SS", 205, 515, 35, 7960, 193, 15, 900, "B", 3.7, "Good", "High-temp, petrochemical reformer tubes"),
+    "S34800": AlloyData("S34800", "348 SS (Nb-Ta)", "Austenitic SS", 205, 515, 35, 7960, 193, 15, 870, "B", 3.8, "Good", "Nuclear service, Nb+Ta stabilised"),
+    "S33000": AlloyData("S33000", "330 SS (35Ni-19Cr)", "Austenitic SS", 205, 515, 35, 7990, 196, 12, 1100, "A", 6.0, "Good", "High-temp carburising, heat treat fixtures"),
+    "S38100": AlloyData("S38100", "18-18-2 (Cr-Ni-Si)", "Austenitic SS", 240, 585, 35, 7870, 193, 15, 1050, "B", 4.0, "Good", "High-temp oxidation, furnace parts"),
+
+    # ── Additional stainless — ferritic ──────────────────────────────────────
+    "S40500": AlloyData("S40500", "405 SS (Al-modified)", "Ferritic SS", 170, 415, 20, 7740, 200, 27, 700, "C", 1.8, "Good", "Weldable 410 alternative, liners, flanges"),
+    "S40900": AlloyData("S40900", "409 SS (Ti-stab)", "Ferritic SS", 170, 380, 20, 7750, 200, 27, 815, "D", 1.6, "Good", "Automotive exhaust systems, catalytic converters"),
+    "S41003": AlloyData("S41003", "410S SS (low C)", "Ferritic SS", 205, 415, 22, 7750, 200, 25, 650, "C", 1.9, "Good", "Weld overlay, liner plate, heat exchangers"),
+    "S43400": AlloyData("S43400", "434 SS (1% Mo)", "Ferritic SS", 205, 450, 22, 7750, 200, 26, 815, "C", 2.2, "Good", "Automotive trim with better corrosion than 430"),
+    "S43600": AlloyData("S43600", "436 SS (Mo+Nb)", "Ferritic SS", 205, 450, 22, 7750, 200, 26, 870, "C", 2.3, "Good", "Automotive exhaust, cookware"),
+    "S43940": AlloyData("S43940", "439 SS (Ti+Al stab)", "Ferritic SS", 205, 415, 22, 7720, 200, 25, 870, "C", 2.1, "Good", "Water heaters, food equipment"),
+    "S44100": AlloyData("S44100", "441 SS (Ti+Nb stab)", "Ferritic SS", 250, 450, 20, 7700, 220, 25, 950, "C", 2.4, "Good", "Automotive exhaust, hot water tanks"),
+    "S44400": AlloyData("S44400", "444 SS (2% Mo, Ti+Nb)", "Ferritic SS", 275, 415, 20, 7750, 200, 25, 900, "B", 2.8, "Good", "Hot water, chloride resistance, heaters"),
+    "S44600": AlloyData("S44600", "446 SS (27% Cr)", "Ferritic SS", 275, 515, 20, 7550, 200, 23, 1100, "B", 2.5, "Fair", "High-temp oxidation, furnace parts to 1100C"),
+    "S43020": AlloyData("S43020", "430F SS (free-machining)", "Ferritic SS", 205, 450, 20, 7740, 200, 26, 815, "C", 2.1, "Poor", "Screw machine parts, valves"),
+
+    # ── Additional stainless — martensitic ───────────────────────────────────
+    "S40300": AlloyData("S40300", "403 SS (turbine grade)", "Martensitic SS", 415, 690, 20, 7750, 200, 25, 650, "C", 2.2, "Fair", "Steam turbine blades, compressor parts"),
+    "S41000": AlloyData("S41000", "410 SS", "Martensitic SS", 275, 480, 20, 7750, 200, 25, 650, "C", 2.0, "Fair", "Cutlery, pump shafts, valve trim"),
+    "S41400": AlloyData("S41400", "414 SS (2%Ni)", "Martensitic SS", 830, 1030, 15, 7780, 200, 25, 500, "C", 2.5, "Poor", "Springs, valve parts, machine parts"),
+    "S41600": AlloyData("S41600", "416 SS (free-machining)", "Martensitic SS", 415, 690, 18, 7700, 200, 25, 650, "C", 2.2, "Poor", "Screw machine parts, bolts, pump shafts"),
+    "S42020": AlloyData("S42020", "420F SS (free-machining)", "Martensitic SS", 415, 690, 15, 7730, 200, 25, 500, "C", 2.3, "Poor", "Screw machine, mold cavities"),
+    "S43100": AlloyData("S43100", "431 SS (16Cr-2Ni)", "Martensitic SS", 655, 860, 20, 7800, 200, 20, 600, "C", 2.8, "Poor", "Pump shafts, marine hardware, valves"),
+    "S44002": AlloyData("S44002", "440A SS", "Martensitic SS", 1480, 1720, 5, 7750, 200, 24, 425, "C", 2.8, "Poor", "Cutlery, bearings, light instruments"),
+    "S44003": AlloyData("S44003", "440B SS", "Martensitic SS", 1620, 1860, 3, 7750, 200, 24, 425, "C", 2.9, "Poor", "Bearings, molds, higher hardness cutlery"),
+    "S15500": AlloyData("S15500", "15-5 PH SS", "PH SS", 1170, 1310, 10, 7780, 197, 14, 350, "C", 6.0, "Poor", "Aerospace, nacelles, valves, gears"),
+
+    # ── Additional duplex SS ──────────────────────────────────────────────────
+    "S32003": AlloyData("S32003", "2003 Lean Duplex", "Duplex SS", 450, 620, 30, 7800, 200, 17, 250, "B", 3.0, "Good", "Cost-effective duplex for tanks and vessels"),
+    "S32304": AlloyData("S32304", "2304 Duplex", "Duplex SS", 400, 600, 25, 7800, 200, 17, 250, "B", 3.5, "Good", "Lean duplex, moderate chloride, bridges"),
+    "S31200": AlloyData("S31200", "44LN Duplex", "Duplex SS", 450, 690, 25, 7800, 200, 16, 300, "A", 5.0, "Good", "Piping, heat exchangers, moderate chloride"),
+    "S31260": AlloyData("S31260", "DP3W Duplex (W-alloyed)", "Duplex SS", 480, 690, 25, 7800, 200, 15, 300, "A", 6.0, "Fair", "Chemical, seawater with W addition"),
+    "S32550": AlloyData("S32550", "Ferralium 255 (Super Duplex)", "Duplex SS", 550, 760, 15, 7810, 200, 14, 300, "A", 7.5, "Fair", "Offshore, seawater, aggressive brines"),
+    "S39274": AlloyData("S39274", "DP3W (Super Duplex)", "Duplex SS", 550, 800, 25, 7780, 200, 14, 300, "A", 8.5, "Fair", "Deep offshore, pipeline, seawater"),
+    "S32760": AlloyData("S32760", "Zeron 100 (Super Duplex)", "Duplex SS", 550, 750, 25, 7800, 200, 14, 300, "A", 8.0, "Fair", "Seawater, oil and gas, high chloride"),
+
+    # ── Super austenitic SS ────────────────────────────────────────────────────
+    "N08904": AlloyData("N08904", "904L SS", "Super Austenitic", 220, 490, 35, 7960, 197, 12, 400, "A", 6.0, "Good", "Sulphuric acid, phosphoric acid, seawater"),
+    "S31254b": AlloyData("S31254b", "1925hMo (6Mo-N)", "Super Austenitic", 295, 650, 35, 8020, 196, 12, 450, "A", 9.5, "Good", "Seawater, bleach, flue gas"),
+    "N08020b": AlloyData("N08020b", "Carpenter 20Cb-3", "Super Austenitic", 241, 551, 30, 8084, 193, 12, 425, "A", 7.5, "Good", "Sulfuric acid 50-98%, chemical plant"),
+    "N08031b": AlloyData("N08031b", "Alloy 31 extra Mo", "Super Austenitic", 310, 650, 40, 8030, 196, 12, 700, "A", 11.0, "Good", "Mixed acids, reducing/oxidising service"),
+
+    # ── Additional titanium alloys ────────────────────────────────────────────
+    "R50400": AlloyData("R50400", "CP Ti Grade 3", "Titanium", 380, 450, 18, 4510, 103, 17, 315, "A", 13.0, "Good", "Chemical equipment needing moderate strength"),
+    "R50700": AlloyData("R50700", "CP Ti Grade 4", "Titanium", 480, 550, 15, 4510, 103, 17, 315, "A", 14.0, "Fair", "Surgical implants, marine, valve bodies"),
+    "R52400": AlloyData("R52400", "Ti-0.2Pd (Grade 7)", "Titanium", 275, 345, 20, 4510, 103, 18, 315, "A", 18.0, "Good", "Superior corrosion, reducing acids"),
+    "R56320": AlloyData("R56320", "Ti-3Al-2.5V (Grade 9)", "Titanium Alloy", 520, 620, 15, 4480, 107, 10, 350, "A", 16.0, "Good", "Hydraulic tubing, bicycle frames, aircraft"),
+    "R54620": AlloyData("R54620", "Ti-5Al-2.5Sn (Grade 6)", "Titanium Alloy", 760, 830, 10, 4480, 110, 8, 480, "A", 22.0, "Fair", "Jet engine compressors, cryogenic pressure vessels"),
+    "R54810": AlloyData("R54810", "Ti-8Al-1Mo-1V", "Titanium Alloy", 900, 970, 10, 4370, 120, 7, 450, "A", 28.0, "Fair", "High-temp compressor blades, jet engines"),
+    "R56620": AlloyData("R56620", "Ti-6Al-6V-2Sn", "Titanium Alloy", 1000, 1100, 10, 4540, 114, 7, 350, "A", 28.0, "Poor", "Airframe structures, fasteners"),
+    "R58010": AlloyData("R58010", "Ti-5553 (Ti-5Al-5V-5Mo-3Cr)", "Beta Titanium", 1100, 1200, 8, 4660, 115, 7, 300, "A", 32.0, "Poor", "Landing gear, airframe primary structure"),
+    "R58045": AlloyData("R58045", "Ti-15Mo (Beta alloy)", "Beta Titanium", 770, 860, 15, 4950, 83, 7, 300, "A", 28.0, "Fair", "Medical implants, orthopedic devices"),
+    "R56400b": AlloyData("R56400b", "Ti-6Al-4V Grade 5", "Titanium Alloy", 880, 950, 14, 4430, 114, 7, 400, "A", 20.0, "Fair", "Standard aerospace alloy, pressure vessels"),
+    "R52250": AlloyData("R52250", "Ti-0.15Pd (Grade 16)", "Titanium", 275, 345, 20, 4510, 103, 18, 315, "A", 17.0, "Good", "Chemical, marine corrosion resistance"),
+    "R53400": AlloyData("R53400", "Ti-3Al-8V-6Cr-4Zr-4Mo", "Beta Titanium", 1030, 1100, 10, 4820, 100, 7, 300, "A", 34.0, "Poor", "Deep well oil completion, springs"),
+
+    # ── Additional aluminium alloys ───────────────────────────────────────────
+    "A91050": AlloyData("A91050", "AA1050-H14", "Aluminum Alloy", 85, 105, 12, 2705, 69, 222, 150, "A", 1.2, "Excellent", "Chemical tanks, food processing, reflectors"),
+    "A91060": AlloyData("A91060", "AA1060-H18", "Aluminum Alloy", 115, 130, 6, 2705, 69, 234, 150, "A", 1.2, "Excellent", "Electrical conductors, heat sinks"),
+    "A91100": AlloyData("A91100", "AA1100-H14 (pure Al)", "Aluminum Alloy", 90, 110, 12, 2710, 69, 218, 150, "A", 1.1, "Excellent", "Sheet, packaging, heat exchangers"),
+    "A91350": AlloyData("A91350", "AA1350 (electrical)", "Aluminum Alloy", 55, 85, 20, 2705, 69, 230, 100, "A", 1.3, "Excellent", "Electrical conductors, overhead lines"),
+    "A92011": AlloyData("A92011", "AA2011-T3 (free-mach)", "Aluminum Alloy", 290, 380, 15, 2830, 70, 151, 150, "C", 2.5, "Poor", "Screw machine parts, fittings"),
+    "A92017": AlloyData("A92017", "AA2017-T4", "Aluminum Alloy", 275, 425, 22, 2790, 72, 134, 150, "C", 2.5, "Poor", "Fasteners, rivets, screw machine"),
+    "A92117": AlloyData("A92117", "AA2117-T4 (rivet)", "Aluminum Alloy", 165, 295, 27, 2760, 71, 130, 150, "C", 2.3, "Poor", "Aircraft rivets, standard rivet alloy"),
+    "A92124": AlloyData("A92124", "AA2124-T851 (improved 2024)", "Aluminum Alloy", 440, 490, 8, 2780, 73, 121, 175, "C", 3.0, "Poor", "Aerospace plate, improved fracture toughness"),
+    "A93004": AlloyData("A93004", "AA3004-H34", "Aluminum Alloy", 215, 240, 9, 2720, 70, 163, 180, "B", 1.5, "Good", "Beverage cans, cookware, general sheet"),
+    "A93105": AlloyData("A93105", "AA3105-H14", "Aluminum Alloy", 150, 180, 10, 2720, 70, 163, 180, "B", 1.4, "Excellent", "Residential siding, mobile homes, gutters"),
+    "A94043": AlloyData("A94043", "AA4043 (filler wire)", "Aluminum Alloy", 55, 145, 8, 2690, 71, 155, 150, "B", 1.5, "Excellent", "Welding filler for 6xxx series"),
+    "A95005": AlloyData("A95005", "AA5005-H34", "Aluminum Alloy", 145, 165, 8, 2700, 69, 147, 200, "A", 1.5, "Excellent", "Architectural, anodised panels, cookware"),
+    "A95056": AlloyData("A95056", "AA5056-H18", "Aluminum Alloy", 415, 435, 10, 2640, 71, 117, 170, "B", 1.9, "Good", "Cable sheathing, rivets, marine"),
+    "A95154": AlloyData("A95154", "AA5154-H34", "Aluminum Alloy", 200, 240, 10, 2660, 70, 126, 200, "A", 1.7, "Excellent", "Marine, pressure vessels, cryogenic"),
+    "A95251": AlloyData("A95251", "AA5251-H34", "Aluminum Alloy", 170, 215, 12, 2690, 70, 138, 200, "A", 1.6, "Excellent", "Marine, automotive, structural panels"),
+    "A95356": AlloyData("A95356", "AA5356 (filler wire)", "Aluminum Alloy", 145, 260, 17, 2640, 71, 117, 150, "A", 1.6, "Excellent", "Weld filler for 5xxx and 6xxx, marine"),
+    "A95454": AlloyData("A95454", "AA5454-H32", "Aluminum Alloy", 200, 250, 10, 2690, 70, 134, 200, "A", 1.7, "Excellent", "Truck bodies, pressure vessels, moderate temp"),
+    "A95754": AlloyData("A95754", "AA5754-H22", "Aluminum Alloy", 160, 220, 12, 2660, 70, 138, 200, "A", 1.6, "Excellent", "Automotive inner panels, marine"),
+    "A96005": AlloyData("A96005", "AA6005-T5 (extrusion)", "Aluminum Alloy", 260, 270, 8, 2700, 69, 170, 200, "B", 1.8, "Good", "Ladder rails, structural extrusions"),
+    "A96063": AlloyData("A96063", "AA6063-T6", "Aluminum Alloy", 215, 245, 12, 2700, 69, 201, 200, "B", 1.6, "Good", "Architectural extrusions, window frames"),
+    "A96101": AlloyData("A96101", "AA6101-T61 (elect.)", "Aluminum Alloy", 195, 215, 15, 2700, 69, 205, 150, "B", 1.5, "Good", "High-conductivity bus bars, electrical"),
+    "A96262": AlloyData("A96262", "AA6262-T9 (free-mach)", "Aluminum Alloy", 290, 400, 9, 2720, 69, 155, 200, "C", 2.0, "Fair", "Screw machine parts, valves, fittings"),
+    "A97020": AlloyData("A97020", "AA7020-T6", "Aluminum Alloy", 280, 350, 10, 2780, 70, 130, 150, "C", 2.5, "Good", "Military, armored vehicles, marine"),
+    "A97049": AlloyData("A97049", "AA7049-T73511", "Aluminum Alloy", 450, 515, 11, 2840, 72, 154, 150, "C", 3.3, "Poor", "Aircraft fuselage frames, bulkheads"),
+    "A97150": AlloyData("A97150", "AA7150-T6151", "Aluminum Alloy", 490, 525, 11, 2830, 72, 155, 150, "C", 3.4, "Poor", "Upper wing skin, aerospace structural"),
+    "A97175": AlloyData("A97175", "AA7175-T736", "Aluminum Alloy", 490, 525, 10, 2800, 72, 155, 150, "C", 3.4, "Poor", "Aerospace forgings, excellent toughness"),
+    "A97475": AlloyData("A97475", "AA7475-T761", "Aluminum Alloy", 450, 510, 12, 2810, 72, 155, 150, "C", 3.6, "Poor", "High-toughness fuselage skin, pressure vessel"),
+
+    # ── Additional copper alloys ──────────────────────────────────────────────
+    "C10100": AlloyData("C10100", "OFE Copper (C101)", "Copper Alloy", 55, 220, 45, 8940, 120, 395, 200, "A", 6.0, "Excellent", "High vacuum electronics, waveguides"),
+    "C12200": AlloyData("C12200", "DHP Copper (C122)", "Copper Alloy", 69, 220, 45, 8940, 120, 340, 200, "A", 5.5, "Excellent", "Plumbing tube, HVAC, refrigeration"),
+    "C14500": AlloyData("C14500", "Tellurium Copper (C145)", "Copper Alloy", 275, 310, 12, 8940, 115, 355, 200, "B", 5.0, "Poor", "Screw machine electrical components"),
+    "C15000": AlloyData("C15000", "Zirconium Copper (C150)", "Copper Alloy", 380, 420, 10, 8900, 128, 320, 300, "A", 7.0, "Fair", "Resistance welding electrodes, high-temp Cu"),
+    "C18200": AlloyData("C18200", "Chromium Copper (C182)", "Copper Alloy", 415, 450, 12, 8890, 128, 324, 300, "A", 6.5, "Fair", "Resistance welding electrodes, spot weld tips"),
+    "C22000": AlloyData("C22000", "Commercial Bronze 90%", "Copper Alloy", 95, 290, 45, 8800, 115, 189, 200, "A", 4.0, "Good", "Architectural hardware, fasteners, coins"),
+    "C23000": AlloyData("C23000", "Red Brass 85%", "Copper Alloy", 105, 310, 47, 8750, 115, 159, 200, "A", 3.8, "Good", "Plumbing fittings, radiator cores"),
+    "C26000": AlloyData("C26000", "Cartridge Brass 70%", "Copper Alloy", 95, 300, 68, 8530, 110, 120, 200, "B", 3.5, "Good", "Ammunition, springs, deep drawn parts"),
+    "C26800": AlloyData("C26800", "Yellow Brass 66%", "Copper Alloy", 100, 315, 60, 8470, 110, 117, 200, "B", 3.3, "Good", "Hardware, lamp fixtures, tube"),
+    "C28000": AlloyData("C28000", "Muntz Metal 60%", "Copper Alloy", 145, 380, 40, 8390, 103, 123, 200, "B", 3.2, "Fair", "Valves, fittings, heat exchanger plates"),
+    "C33000": AlloyData("C33000", "Low Leaded Brass", "Copper Alloy", 105, 325, 55, 8500, 110, 120, 200, "C", 3.4, "Fair", "Automatic screw machine, valves"),
+    "C35300": AlloyData("C35300", "High Leaded Brass", "Copper Alloy", 105, 340, 45, 8490, 103, 117, 200, "C", 3.3, "Poor", "Free-machining fittings, gears"),
+    "C37700": AlloyData("C37700", "Forging Brass (C377)", "Copper Alloy", 140, 380, 30, 8440, 103, 120, 200, "C", 3.6, "Fair", "Forgings, valves, plumbing fittings"),
+    "C46400": AlloyData("C46400", "Naval Brass (C464)", "Copper Alloy", 170, 380, 40, 8410, 103, 116, 230, "A", 4.2, "Good", "Marine hardware, shafting, propeller shafts"),
+    "C51000": AlloyData("C51000", "Phosphor Bronze 5%A", "Copper Alloy", 140, 325, 48, 8860, 110, 69, 250, "A", 5.0, "Good", "Springs, electrical contacts, bearings"),
+    "C52100": AlloyData("C52100", "Phosphor Bronze 8%C", "Copper Alloy", 175, 345, 35, 8800, 110, 62, 250, "A", 5.2, "Good", "Wear plates, bushings, gears, valve bodies"),
+    "C64700": AlloyData("C64700", "Silicon-Nickel Bronze", "Copper Alloy", 345, 655, 10, 8750, 120, 36, 300, "A", 6.5, "Good", "Marine fasteners, pump shafts, valves"),
+    "C65500": AlloyData("C65500", "High-Silicon Bronze A", "Copper Alloy", 207, 415, 30, 8530, 115, 36, 300, "A", 5.5, "Good", "Chemical vessels, marine hardware"),
+    "C72200": AlloyData("C72200", "Cu-Ni-Cr (C722)", "Copper Alloy", 380, 550, 15, 8900, 155, 29, 350, "A", 7.0, "Good", "Seawater condensers, improved erosion"),
+    "C75200": AlloyData("C75200", "Nickel Silver 18% (C752)", "Copper Alloy", 207, 414, 35, 8730, 125, 29, 200, "B", 5.0, "Good", "Optical frames, musical instruments, silverware"),
+    "C83600": AlloyData("C83600", "Leaded Red Brass (cast)", "Copper Alloy", 110, 235, 20, 8830, 80, 72, 200, "A", 4.5, "Good", "Plumbing fittings, valves, low-pressure cast"),
+    "C90300": AlloyData("C90300", "Tin Bronze 8-4 (cast)", "Copper Alloy", 150, 290, 20, 8770, 83, 75, 230, "A", 5.0, "Good", "Bearings, bushings, pump bodies"),
+    "C93200": AlloyData("C93200", "SAE 660 Bearing Bronze", "Copper Alloy", 125, 240, 18, 8930, 83, 59, 200, "A", 4.8, "Good", "High-load bearings, bushings, worm gears"),
+    "C36000": AlloyData("C36000", "Free-Cutting Brass (C360)", "Copper Alloy", 124, 340, 53, 8500, 97, 116, 200, "C", 3.5, "Poor", "Screw machine parts, fasteners"),
+
+    # ── Additional nickel alloys ──────────────────────────────────────────────
+    "N06601": AlloyData("N06601", "Inconel 601", "Nickel Alloy", 205, 550, 30, 8110, 211, 11, 1200, "A", 15.0, "Good", "High-temp oxidation, thermal processing"),
+    "N07090": AlloyData("N07090", "Nimonic 90 (Ni-Cr-Co)", "Nickel Superalloy", 770, 1080, 20, 8180, 225, 12, 950, "A", 22.0, "Fair", "Turbine blades, discs, rings"),
+    "N07263": AlloyData("N07263", "Nimonic 263 (Ni-Cr-Co-Mo)", "Nickel Superalloy", 600, 1000, 26, 8360, 220, 11, 900, "A", 24.0, "Good", "Sheet fabrications, combustion chambers"),
+    "N07041": AlloyData("N07041", "Rene 41 (Ni-Cr-Co-Mo)", "Nickel Superalloy", 900, 1310, 14, 8250, 222, 9, 980, "A", 30.0, "Poor", "Jet engine discs, sheet structure to 980C"),
+    "N07720": AlloyData("N07720", "Udimet 720 (Ni-Cr-Co-Mo)", "Nickel Superalloy", 1100, 1440, 10, 8070, 218, 13, 980, "A", 35.0, "Poor", "Gas turbine discs, high-temp rotating"),
+    "N10003": AlloyData("N10003", "Hastelloy N (Ni-Mo-Cr)", "Nickel Alloy", 290, 760, 40, 9220, 214, 12, 700, "A", 16.0, "Good", "Molten fluoride salt, molten salt reactor"),
+    "N10004": AlloyData("N10004", "Hastelloy W (Ni-Mo)", "Nickel Alloy", 380, 860, 40, 9040, 218, 11, 600, "A", 15.0, "Good", "Welding filler, joining dissimilar metals"),
+    "N08330": AlloyData("N08330", "RA 330 (35Ni-19Cr-Si)", "Nickel Alloy", 205, 515, 35, 7990, 196, 12, 1100, "A", 9.0, "Good", "Carburising, nitriding, heat treat fixtures"),
+    "N09901": AlloyData("N09901", "Incoloy 901 (Ni-Fe-Cr-Ti)", "Nickel Superalloy", 790, 1100, 15, 8220, 218, 12, 760, "A", 18.0, "Fair", "Gas turbine discs and shafts"),
+    "N07252": AlloyData("N07252", "M-252 (Ni-Cr-Co-Mo-W)", "Nickel Superalloy", 860, 1200, 14, 8250, 220, 11, 950, "A", 28.0, "Poor", "Turbine blades, jet engine rotating parts"),
+    "N06671": AlloyData("N06671", "Inconel 671 (50Cr-Ni)", "Nickel Alloy", 275, 690, 25, 8020, 218, 10, 1150, "A", 20.0, "Fair", "Overlay cladding for sulfidation resist."),
+    "N06693": AlloyData("N06693", "Inconel 693 (Ni-Cr-Al)", "Nickel Alloy", 310, 690, 30, 8190, 205, 11, 1150, "A", 22.0, "Good", "Metal dusting resistance, petrochemical"),
+    "N06706": AlloyData("N06706", "Inconel 706 (Ni-Fe-Cr-Nb)", "Nickel Superalloy", 860, 1100, 15, 8120, 213, 12, 650, "A", 16.0, "Fair", "Gas turbine discs, casings, lower cost 718"),
+    "N08825": AlloyData("N08825", "Incoloy 825", "Nickel Alloy", 235, 590, 30, 8140, 196, 11, 450, "A", 10.0, "Good", "Chemical processing, nuclear, acid handling"),
+    "N07725": AlloyData("N07725", "Inconel 725", "Nickel Alloy", 895, 1140, 20, 8310, 200, 11, 650, "A", 17.0, "Fair", "Subsea wellhead connectors, premium bolting"),
+    "N07718": AlloyData("N07718", "Inconel 718", "Nickel Superalloy", 1100, 1380, 12, 8220, 200, 11, 700, "A", 18.0, "Fair", "Gas turbines, cryogenic to high temp"),
+    "N06625b": AlloyData("N06625b", "Inconel 625 (anneal)", "Nickel Alloy", 414, 827, 30, 8440, 205, 10, 1000, "A", 14.0, "Good", "Chemical, aerospace, seawater overlay"),
+    "N07080b": AlloyData("N07080b", "Nimonic 75 (Ni-Cr)", "Nickel Alloy", 250, 700, 35, 8370, 225, 11, 1000, "A", 14.0, "Good", "Sheet metalwork, thermocouple sheaths"),
+    "N07105": AlloyData("N07105", "Nimonic 105 (Ni-Co-Cr)", "Nickel Superalloy", 890, 1180, 14, 7990, 225, 12, 990, "A", 28.0, "Poor", "Turbine blades and discs, hot-press dies"),
+    "N06022b": AlloyData("N06022b", "Hastelloy C-22 HS", "Nickel Alloy", 415, 800, 35, 8690, 211, 10, 1000, "A", 16.0, "Good", "Chemical, pharmaceutical, pulp & paper"),
+    "N10276b": AlloyData("N10276b", "Hastelloy C-276 weld", "Nickel Alloy", 310, 690, 40, 8890, 205, 10, 1000, "A", 15.0, "Good", "Most commonly used Ni alloy for severe corrosion"),
+
+    # ── Additional cast irons ─────────────────────────────────────────────────
+    "F10005": AlloyData("F10005", "Gray Iron Class 25", "Cast Iron", 0, 172, 0, 7200, 100, 48, 350, "D", 0.6, "Poor", "Engine blocks, compressor housings, pipe"),
+    "F10009": AlloyData("F10009", "Gray Iron Class 35", "Cast Iron", 0, 241, 0, 7200, 110, 51, 350, "D", 0.7, "Poor", "Machine tool bases, cylinder blocks"),
+    "F10012": AlloyData("F10012", "Gray Iron Class 40", "Cast Iron", 0, 276, 0, 7250, 115, 51, 350, "D", 0.75, "Poor", "Heavy machine parts, die blocks"),
+    "F10014": AlloyData("F10014", "Gray Iron Class 50", "Cast Iron", 0, 345, 0, 7300, 130, 46, 350, "D", 0.9, "Poor", "High-load bases, diesel cylinder liners"),
+    "F32800": AlloyData("F32800", "Ductile Iron 60-40-18", "Ductile Iron", 275, 415, 18, 7100, 169, 36, 400, "C", 0.9, "Poor", "Pipe fittings, agriculture, low stress"),
+    "F33800": AlloyData("F33800", "Ductile Iron 80-55-06", "Ductile Iron", 379, 552, 6, 7100, 169, 36, 400, "C", 0.95, "Poor", "Valves, pumps, machinery components"),
+    "F34800": AlloyData("F34800", "Ductile Iron 100-70-03", "Ductile Iron", 483, 689, 3, 7100, 169, 33, 400, "C", 1.0, "Poor", "Gears, crankshafts, high-strength castings"),
+    "F36200": AlloyData("F36200", "Ductile Iron 120-90-02", "Ductile Iron", 621, 827, 2, 7100, 169, 30, 400, "C", 1.1, "Poor", "High-strength, wear-resistant castings"),
+    "F41000": AlloyData("F41000", "Austempered DI Grade 1", "Ductile Iron", 550, 850, 10, 7100, 180, 28, 350, "C", 1.5, "Poor", "Gears, sprockets, ADI high strength"),
+    "F41002": AlloyData("F41002", "Austempered DI Grade 3", "Ductile Iron", 760, 1050, 4, 7100, 185, 26, 350, "C", 1.6, "Poor", "Wear parts, high-strength ADI"),
+    "F43000": AlloyData("F43000", "Ni-Resist Type 1 (austenitic)", "Cast Iron", 170, 170, 3, 7400, 100, 38, 550, "B", 2.5, "Poor", "Corrosion/heat resistant, pump casings"),
+    "F45000": AlloyData("F45000", "Compacted Graphite Iron", "Cast Iron", 300, 400, 1, 7100, 140, 38, 400, "D", 1.0, "Poor", "Engine blocks, exhausts, diesel pistons"),
+    "F46000": AlloyData("F46000", "White Iron (Ni-Hard 1)", "Cast Iron", 0, 600, 0, 7600, 180, 14, 400, "D", 1.3, "Poor", "Slurry pumps, crushing liners, ore handling"),
+
+    # ── Refractory metals ─────────────────────────────────────────────────────
+    "R03600": AlloyData("R03600", "Molybdenum (pure Mo)", "Refractory", 500, 620, 25, 10220, 320, 138, 1700, "C", 25.0, "Poor", "High-temp furnaces, electrodes, TMS"),
+    "R03630": AlloyData("R03630", "TZM (Mo-0.5Ti-0.1Zr)", "Refractory", 600, 760, 20, 10160, 320, 120, 1600, "C", 30.0, "Poor", "Rocket nozzles, forging dies, high-temp"),
+    "R03640": AlloyData("R03640", "MoLa (Mo-La2O3 ODS)", "Refractory", 690, 860, 12, 10200, 325, 100, 1800, "C", 35.0, "Poor", "Lighting, high-temp structural"),
+    "R07003": AlloyData("R07003", "Tungsten (pure W)", "Refractory", 1000, 1510, 2, 19300, 411, 163, 2800, "C", 40.0, "Poor", "X-ray targets, electrode tips, high-temp"),
+    "R07031": AlloyData("R07031", "W-1Re (W-Rhenium 1%)", "Refractory", 1200, 1580, 5, 19500, 430, 150, 2800, "C", 80.0, "Poor", "Thermocouples, lamp filaments, improved ductility"),
+    "R07040": AlloyData("R07040", "W-3Re (W-Rhenium 3%)", "Refractory", 1380, 1720, 8, 19600, 430, 140, 2800, "C", 120.0, "Poor", "Thermocouples, aerospace high-temp"),
+    "R05252": AlloyData("R05252", "Ta-2.5W", "Refractory", 345, 480, 20, 16800, 190, 54, 2000, "A", 60.0, "Fair", "Chemical, surgical implants, capacitors"),
+    "R04261": AlloyData("R04261", "Nb-1Zr", "Refractory", 138, 205, 25, 8590, 100, 52, 1400, "C", 38.0, "Fair", "Nuclear, liquid metal service, rocket nozzles"),
+    "R05400": AlloyData("R05400", "Rhenium (pure Re)", "Refractory", 500, 1170, 20, 21020, 460, 48, 2800, "A", 500.0, "Poor", "Thermocouples, superalloy additive, targets"),
+    "R03700": AlloyData("R03700", "Mo-30W alloy", "Refractory", 620, 800, 12, 13800, 340, 90, 2000, "C", 50.0, "Poor", "Zinc handling, elevated-temp structural"),
+
+    # ── Additional cobalt alloys ──────────────────────────────────────────────
+    "R30006": AlloyData("R30006", "Stellite 6 (Co-Cr-W)", "Cobalt Alloy", 620, 1000, 1, 8440, 225, 15, 1100, "A", 30.0, "Poor", "Valve seats, wear-resistant overlays"),
+    "R30001": AlloyData("R30001", "Stellite 1 (Co-Cr-W 2.5C)", "Cobalt Alloy", 690, 1100, 0, 8690, 240, 12, 1000, "A", 35.0, "Poor", "Extreme wear, cutting tools, saw tips"),
+    "R30012": AlloyData("R30012", "Stellite 12 (Co-Cr-W 1.4C)", "Cobalt Alloy", 640, 1060, 1, 8640, 230, 13, 1050, "A", 32.0, "Poor", "Valve seats, cutting tools"),
+    "R30021": AlloyData("R30021", "Stellite 21 (Co-Cr-Mo cast)", "Cobalt Alloy", 550, 895, 8, 8330, 234, 14, 1100, "A", 35.0, "Poor", "Medical implants, valve bodies, corrosion"),
+    "R30025": AlloyData("R30025", "Haynes 25 / L-605 (Co-Cr-W-Ni)", "Cobalt Alloy", 450, 950, 45, 9130, 232, 10, 1100, "A", 34.0, "Poor", "Jet engine combustors, orthopedic implants"),
+    "R30031": AlloyData("R30031", "Stellite 31 (Co-Cr-Ni-W)", "Cobalt Alloy", 550, 895, 6, 8500, 225, 12, 1100, "A", 33.0, "Poor", "Gas turbine nozzle guide vanes"),
+    "R31233": AlloyData("R31233", "Haynes HR-160 (Co-Ni-Cr-Si)", "Cobalt Alloy", 400, 800, 45, 8220, 215, 11, 1150, "A", 36.0, "Good", "High-temp, sulfidising, chlorine environments"),
+    "R30155": AlloyData("R30155", "Multimet N-155 (Co-Ni-Cr-Mo-W)", "Cobalt Alloy", 345, 760, 40, 8170, 215, 10, 980, "A", 28.0, "Good", "Jet engine sheet, transition ducts"),
+    "R30103": AlloyData("R30103", "Co-Cr-Mo (biomedical)", "Cobalt Alloy", 517, 897, 20, 8300, 220, 14, 500, "A", 40.0, "Poor", "Hip/knee implants, dental castings"),
+
+    # ── Additional tool steels ────────────────────────────────────────────────
+    "T30100": AlloyData("T30100", "D1 Cold Work Tool Steel", "Tool Steel", 1380, 1720, 2, 7700, 210, 20, 400, "C", 6.5, "Poor", "Cold work, blanking, coining dies"),
+    "T30403": AlloyData("T30403", "D3 Cold Work Tool Steel", "Tool Steel", 1450, 1860, 1, 7700, 210, 20, 400, "C", 7.0, "Poor", "Long-run blanking and forming dies"),
+    "T30407": AlloyData("T30407", "D7 Cold Work Tool Steel", "Tool Steel", 1550, 2070, 1, 7680, 210, 18, 400, "C", 7.5, "Poor", "Wear plates, extrusion dies"),
+    "T11301": AlloyData("T11301", "M1 High Speed Steel", "Tool Steel", 1760, 1930, 2, 8070, 220, 23, 540, "C", 7.0, "Poor", "General cutting tools, drills"),
+    "T11304": AlloyData("T11304", "M4 High Speed Steel", "Tool Steel", 1860, 2070, 2, 8040, 220, 24, 550, "C", 8.5, "Poor", "Heavy cutting, abrasion-resistant tooling"),
+    "T11307": AlloyData("T11307", "M7 High Speed Steel", "Tool Steel", 1860, 2070, 2, 8020, 220, 23, 550, "C", 7.5, "Poor", "Drills, taps for difficult materials"),
+    "T12001": AlloyData("T12001", "T1 High Speed Steel (W18Cr4V)", "Tool Steel", 1720, 1930, 2, 8670, 220, 20, 600, "C", 9.0, "Poor", "Classic HSS, general cutting tools"),
+    "T12004": AlloyData("T12004", "T4 High Speed Steel (Co)", "Tool Steel", 1900, 2100, 1, 8750, 220, 20, 600, "C", 12.0, "Poor", "Hard materials, high-speed cutting with Co"),
+    "T20811": AlloyData("T20811", "H11 Hot Work Tool Steel", "Tool Steel", 1380, 1590, 8, 7750, 215, 28, 600, "C", 5.5, "Poor", "Hot extrusion and forging dies"),
+    "T20821": AlloyData("T20821", "H21 Hot Work (W-Cr)", "Tool Steel", 1380, 1650, 8, 8280, 215, 22, 650, "C", 8.0, "Poor", "Brass extrusion, hot press tooling"),
+    "T60601": AlloyData("T60601", "O1 Oil-Hardening Tool Steel", "Tool Steel", 1170, 1380, 5, 7800, 207, 42, 400, "C", 4.5, "Poor", "Broaches, taps, general tool room work"),
+    "T60602": AlloyData("T60602", "O2 Oil-Hardening Tool Steel", "Tool Steel", 1030, 1300, 5, 7800, 207, 41, 400, "C", 4.2, "Poor", "Blanking dies, punches, gauges"),
+    "T72301": AlloyData("T72301", "A2 Air-Hardening Tool Steel", "Tool Steel", 1380, 1650, 1, 7860, 210, 30, 425, "C", 5.0, "Poor", "Dies, gauges, slitting cutters, punches"),
+    "T72306": AlloyData("T72306", "A6 Air-Hardening Tool Steel", "Tool Steel", 1380, 1720, 1, 7860, 210, 28, 425, "C", 5.2, "Poor", "Gauges, punches, plastic mold dies"),
+
+    # ── Additional magnesium alloys ───────────────────────────────────────────
+    "M10600": AlloyData("M10600", "AZ61A (Mg-Al-Zn extrusion)", "Magnesium Alloy", 215, 295, 16, 1800, 45, 70, 150, "D", 1.8, "Fair", "Aerospace extrusions, bicycle frames"),
+    "M11800": AlloyData("M11800", "AZ80A (Mg-Al-Zn forging)", "Magnesium Alloy", 250, 340, 7, 1810, 45, 67, 150, "D", 2.0, "Fair", "High-strength forgings, wheels"),
+    "M12330": AlloyData("M12330", "ZM21 (Mg-Zn-Mn)", "Magnesium Alloy", 190, 255, 11, 1780, 45, 100, 150, "D", 2.0, "Fair", "Extrusions, corrosion-resistant parts"),
+    "M16412": AlloyData("M16412", "ZK40A (Mg-Zn-Zr)", "Magnesium Alloy", 250, 290, 7, 1830, 45, 110, 150, "D", 2.5, "Poor", "Extrusions, moderate strength"),
+    "M18220": AlloyData("M18220", "WE43 (Mg-Y-Zr-RE)", "Magnesium Alloy", 205, 285, 7, 1840, 44, 51, 250, "C", 5.0, "Fair", "Elevated-temp Mg alloy to 250C, aerospace"),
+    "M18430": AlloyData("M18430", "WE54 (Mg-Y-RE)", "Magnesium Alloy", 200, 280, 5, 1850, 44, 59, 250, "C", 5.5, "Fair", "Aerospace structural, elevated temperature"),
+    "M19995": AlloyData("M19995", "EZ33A (Mg-RE-Zn-Zr)", "Magnesium Alloy", 110, 160, 3, 1830, 45, 110, 200, "C", 3.5, "Poor", "Sand/die castings, gearbox housings"),
+    "M11630": AlloyData("M11630", "AM60B (Mg-Al die cast)", "Magnesium Alloy", 130, 220, 8, 1800, 45, 62, 120, "D", 1.2, "Poor", "Automotive die castings, instrument panels"),
+
+    # ── Specialty — ODS, high-entropy, intermetallics ─────────────────────────
+    "K93601": AlloyData("K93601", "MA956 (ODS Fe-Cr-Al-Y2O3)", "ODS Steel", 550, 690, 20, 7250, 200, 12, 1300, "B", 50.0, "Poor", "Ultra-high-temp, gas turbine combustors"),
+    "K94610": AlloyData("K94610", "MA957 (ODS 14Cr-Mo-Ti)", "ODS Steel", 600, 760, 15, 7700, 200, 22, 1400, "B", 55.0, "Poor", "Nuclear reactor cladding, fusion first wall"),
+    "K93500": AlloyData("K93500", "PM2000 (ODS Fe-Cr-Al)", "ODS Steel", 640, 800, 12, 7200, 200, 13, 1350, "B", 60.0, "Poor", "Combustor liners, high-temp oxidation"),
+    "HEA001": AlloyData("HEA001", "CoCrFeMnNi (Cantor HEA)", "High-Entropy Alloy", 250, 640, 50, 8000, 202, 14, 700, "A", 30.0, "Fair", "Research, cryogenic toughness, novel coatings"),
+    "HEA002": AlloyData("HEA002", "AlCoCrFeNi HEA", "High-Entropy Alloy", 800, 1100, 15, 6670, 180, 12, 900, "B", 35.0, "Poor", "Wear coatings, high-temp structural research"),
+    "HEA003": AlloyData("HEA003", "CrMnFeCoNi FCC-HEA", "High-Entropy Alloy", 350, 700, 40, 7980, 200, 13, 700, "A", 28.0, "Fair", "Cryogenic applications, novel alloy research"),
+    "HEA004": AlloyData("HEA004", "TiZrNbHfTa BCC-HEA", "High-Entropy Alloy", 900, 1100, 10, 9940, 120, 8, 1100, "A", 80.0, "Poor", "Refractory HEA, ultra-high temperature"),
+    "INT001": AlloyData("INT001", "TiAl (gamma-TiAl)", "Intermetallic", 350, 500, 2, 3800, 172, 22, 900, "B", 25.0, "Poor", "Low-pressure turbine blades, light weight vs Ni"),
+    "INT002": AlloyData("INT002", "Ni3Al (gamma-prime)", "Intermetallic", 700, 1000, 3, 7500, 200, 20, 1000, "B", 20.0, "Poor", "Turbine blade gamma-prime strengthener"),
+    "INT003": AlloyData("INT003", "NiAl (B2 intermetallic)", "Intermetallic", 400, 650, 2, 5860, 294, 76, 1200, "B", 30.0, "Poor", "Overlay coatings, potential turbine blade"),
+    "INT004": AlloyData("INT004", "MoSi2 (molybdenum disilicide)", "Intermetallic", 0, 500, 0, 6310, 440, 52, 1700, "C", 15.0, "Poor", "Heating elements to 1700C, high-temp coatings"),
+
+    # ── Additional zirconium and nuclear alloys ────────────────────────────────
+    "R60704": AlloyData("R60704", "Zr 704 (Zr-1.5Sn)", "Zirconium Alloy", 380, 480, 16, 6560, 95, 18, 350, "A", 55.0, "Good", "Chemical equipment, heat exchangers"),
+    "R60802": AlloyData("R60802", "Zircaloy-2 (Zr-Sn-Fe-Ni)", "Zirconium Alloy", 380, 480, 20, 6560, 99, 17, 350, "A", 60.0, "Good", "Nuclear fuel cladding, BWR"),
+    "R60804": AlloyData("R60804", "Zircaloy-4 (Zr-Sn-Fe-Cr)", "Zirconium Alloy", 380, 480, 20, 6560, 99, 18, 350, "A", 60.0, "Good", "Nuclear fuel cladding, PWR"),
+    "R60901": AlloyData("R60901", "ZIRLO (Zr-Nb-Sn)", "Zirconium Alloy", 415, 515, 16, 6550, 95, 16, 350, "A", 65.0, "Good", "Advanced PWR fuel cladding, reduced creep"),
+
+    # ── Additional precious and specialty metals ────────────────────────────────
+    "P00100": AlloyData("P00100", "Platinum (pure Pt)", "Precious Metal", 125, 150, 35, 21450, 168, 72, 1700, "A", 8000.0, "Good", "High-temp crucibles, thermocouples, catalysts"),
+    "P01000": AlloyData("P01000", "Palladium (pure Pd)", "Precious Metal", 170, 185, 30, 12020, 121, 72, 1300, "A", 5000.0, "Good", "Catalysts, dental, electronics, hydrogen membrane"),
+    "P00200": AlloyData("P00200", "Pt-10Rh (thermocouple)", "Precious Metal", 200, 380, 25, 20000, 190, 40, 1700, "A", 10000.0, "Poor", "Type S/R thermocouples, lab crucibles"),
+    "P01200": AlloyData("P01200", "Iridium (pure Ir)", "Precious Metal", 1100, 1270, 5, 22560, 528, 147, 2000, "A", 15000.0, "Poor", "Extreme corrosion, satellite thrusters, spark plugs"),
+
+    # ── Lead and low-melting alloys ────────────────────────────────────────────
+    "L50000": AlloyData("L50000", "Pure Lead", "Low-Melting Alloy", 11, 14, 50, 11340, 16, 35, 80, "A", 0.8, "Good", "Radiation shielding, batteries, cable sheathing"),
+    "L50001": AlloyData("L50001", "Lead-Calcium (battery grid)", "Low-Melting Alloy", 40, 48, 30, 11300, 17, 33, 80, "B", 0.9, "Good", "Maintenance-free battery grids"),
+    "L13910": AlloyData("L13910", "Tin-Lead solder 60/40", "Low-Melting Alloy", 27, 50, 35, 8500, 30, 50, 130, "C", 1.5, "Excellent", "Electronic solder, general soldering"),
+    "L13601": AlloyData("L13601", "SAC305 (Pb-free solder)", "Low-Melting Alloy", 35, 55, 25, 7370, 45, 57, 150, "B", 2.0, "Good", "RoHS Pb-free electronics soldering"),
+    "L13602": AlloyData("L13602", "Babbitt (Sn-Sb-Cu)", "Low-Melting Alloy", 55, 75, 8, 7390, 53, 55, 100, "B", 3.0, "Fair", "Journal bearings, crankshaft bearings"),
+
+    # ── Polymers and composites ────────────────────────────────────────────────
+    "NYLON66": AlloyData("NYLON66", "Nylon 66 (PA66)", "Polymer", 83, 83, 60, 1140, 3, 0.25, 120, "B", 0.5, "Poor", "Gears, bearings, bushings, general engineering"),
+    "PVDF001": AlloyData("PVDF001", "PVDF (Kynar)", "Polymer", 34, 52, 100, 1780, 2, 0.19, 150, "A", 3.0, "Poor", "Chemical piping, aggressive acids, pharma"),
+    "PPS001": AlloyData("PPS001", "PPS (Polyphenylene Sulfide)", "Polymer", 90, 90, 2, 1340, 4, 0.30, 220, "A", 2.5, "Poor", "Chemical pumps, high-temp structural polymer"),
+    "PEEK001": AlloyData("PEEK001", "PEEK (unfilled)", "Polymer", 91, 100, 30, 1320, 4, 0.25, 250, "A", 8.0, "Poor", "High-perf bearings, chemical seals, aerospace"),
+    "CFRP001": AlloyData("CFRP001", "CFRP (UD 60% Vf, 0 deg)", "Composite", 1200, 1500, 1, 1600, 170, 5, 150, "B", 25.0, "Poor", "Aerospace primary structure, motorsport"),
+    "CFRP002": AlloyData("CFRP002", "CFRP quasi-isotropic", "Composite", 400, 550, 1, 1600, 70, 4, 150, "B", 20.0, "Poor", "Aircraft fuselage panels, pressure vessels"),
+    "GFRP001": AlloyData("GFRP001", "GFRP (E-glass/epoxy)", "Composite", 200, 300, 2, 1900, 25, 0.3, 120, "B", 3.5, "Poor", "Tanks, piping, wind turbine blades"),
+    "GFRP002": AlloyData("GFRP002", "GFRP (S-glass/epoxy)", "Composite", 250, 380, 2, 1990, 35, 0.3, 120, "B", 5.0, "Poor", "Marine, pressure vessels, ballistics"),
+
+    # ── Additional ceramics ────────────────────────────────────────────────────
+    "SiN001": AlloyData("SiN001", "Si3N4 (silicon nitride)", "Ceramic", 0, 800, 0, 3200, 310, 30, 1400, "A", 15.0, "Poor", "Bearings, cutting inserts, turbine rotors"),
+    "ZrO2001": AlloyData("ZrO2001", "ZrO2 (YSZ — TBC)", "Ceramic", 0, 200, 0, 6050, 200, 2, 2700, "A", 20.0, "Poor", "Thermal barrier coatings, oxygen sensors"),
+    "ZrO2002": AlloyData("ZrO2002", "3Y-TZP Zirconia", "Ceramic", 0, 900, 0, 6000, 210, 3, 1000, "A", 18.0, "Poor", "Dental crowns, bearings, pump seals"),
+    "B4C001": AlloyData("B4C001", "Boron Carbide (B4C)", "Ceramic", 0, 350, 0, 2520, 450, 30, 1400, "A", 30.0, "Poor", "Armor, abrasives, neutron absorber"),
+    "TiN001": AlloyData("TiN001", "TiN coating", "Ceramic", 0, 600, 0, 5400, 250, 29, 600, "A", 10.0, "Poor", "Cutting tool coatings, decorative gold"),
+    "TiC001": AlloyData("TiC001", "TiC (titanium carbide)", "Ceramic", 0, 700, 0, 4940, 440, 22, 900, "A", 12.0, "Poor", "Cutting inserts, wear coatings, cermets"),
+
+    # ── Specialty / niche alloys ───────────────────────────────────────────────
+    "N06082": AlloyData("N06082", "ENiCrFe-3 (Inconel 82 filler)", "Nickel Alloy", 350, 620, 30, 8440, 205, 11, 900, "A", 16.0, "Good", "Welding filler for Ni alloys and dissimilar"),
+    "N10362": AlloyData("N10362", "Hastelloy C-2000 (Ni-Cr-Mo-Cu)", "Nickel Alloy", 355, 793, 40, 8500, 208, 11, 1000, "A", 17.0, "Good", "Universal corrosion resistance, aggressive acids"),
+    "N06058": AlloyData("N06058", "Alloy 58 (59 variant)", "Nickel Alloy", 350, 700, 40, 8600, 205, 11, 1000, "A", 15.0, "Good", "Aggressive chloride and reducing acid service"),
+    "R30556": AlloyData("R30556", "Haynes 556 (Fe-Ni-Co-Cr)", "Cobalt Alloy", 310, 760, 45, 8230, 209, 11, 1080, "A", 22.0, "Good", "High-temp, combined environments, transition"),
+    "K92890": AlloyData("K92890", "Eglin Steel (ES-1)", "Ultra-High-Strength Steel", 1550, 1720, 12, 7850, 200, 30, 300, "D", 10.0, "Poor", "Penetrating munitions, ultra-high-strength"),
+    "K11576": AlloyData("K11576", "HSLA-80 (ASTM A710 Gr.A)", "HSLA Steel", 552, 620, 18, 7850, 200, 48, 370, "C", 2.0, "Good", "Low-temp HSLA, offshore, naval structures"),
+    "K11625": AlloyData("K11625", "HSLA-100 (ASTM A710 Gr.B)", "HSLA Steel", 690, 760, 16, 7850, 200, 47, 370, "C", 2.5, "Good", "High-strength naval and offshore structures"),
+    "S24000": AlloyData("S24000", "Nitronic 60 (Fe-Cr-Ni-Si-Mn)", "Austenitic SS", 415, 690, 40, 7760, 193, 14, 870, "A", 4.5, "Good", "Galling-resistant valves, shafts, fasteners"),
+    "S20910": AlloyData("S20910", "Nitronic 50 (22-13-5)", "Austenitic SS", 380, 690, 35, 7840, 197, 14, 870, "A", 4.0, "Good", "Pump shafts, marine, high-strength SS"),
+    "S21800": AlloyData("S21800", "Nitronic 40 (21-6-9)", "Austenitic SS", 380, 690, 35, 7840, 193, 14, 870, "A", 3.5, "Good", "Cryogenic, valves, high-N austenitic"),
+    "N08367b": AlloyData("N08367b", "AL-6XN (bar/plate)", "Super Austenitic", 345, 750, 30, 7990, 196, 12, 450, "A", 9.5, "Good", "Heat exchangers, desalination, seawater"),
+    "S31266": AlloyData("S31266", "B66 (Cr-Ni-Mo-W-N)", "Super Austenitic", 420, 750, 40, 8000, 195, 12, 400, "A", 11.0, "Good", "Aggressive acid, flue gas desulfurisation"),
+}
+
+
+def select_materials(
+    min_yield_mpa: float = 0, max_density: float = 99999,
+    max_cost: float = 999, min_elongation: float = 0,
+    max_temp_c: float = 20, corrosion_min: str = "D",
+    families: list[str] = None,
+    sort_by: str = "specific_strength",
+    limit: int = 20,
+) -> SelectionResult:
+    """Multi-criteria material selection from the 54-alloy database."""
+    corr_order = {"A": 4, "B": 3, "C": 2, "D": 1}
+    min_corr = corr_order.get(corrosion_min, 0)
+
+    candidates = []
+    for alloy in MATERIAL_DB.values():
+        if alloy.yield_mpa < min_yield_mpa:
+            continue
+        if alloy.density_kg_m3 > max_density:
+            continue
+        if alloy.relative_cost > max_cost:
+            continue
+        if alloy.elongation_pct < min_elongation:
+            continue
+        if alloy.max_service_temp_c < max_temp_c:
+            continue
+        if corr_order.get(alloy.corrosion_rating, 0) < min_corr:
+            continue
+        if families and alloy.family not in families:
+            continue
+        candidates.append(alloy)
+
+    if sort_by == "specific_strength":
+        candidates.sort(key=lambda a: a.yield_mpa / a.density_kg_m3 if a.density_kg_m3 > 0 else 0, reverse=True)
+    elif sort_by == "yield_mpa":
+        candidates.sort(key=lambda a: a.yield_mpa, reverse=True)
+    elif sort_by == "cost":
+        candidates.sort(key=lambda a: a.relative_cost)
+    elif sort_by == "max_temp":
+        candidates.sort(key=lambda a: a.max_service_temp_c, reverse=True)
+
+    return SelectionResult(
+        alloys=candidates[:limit],
+        criteria_used={"min_yield": min_yield_mpa, "max_density": max_density,
+                       "sort": sort_by},
+        total_candidates=len(candidates))
+
+
+def generate_mds(uns: str) -> MDSReport:
+    """Generate Material Data Sheet for given UNS number."""
+    alloy = MATERIAL_DB.get(uns.upper())
+    if alloy is None:
+        raise MaterialNotFoundError(uns)
+
+    return MDSReport(
+        uns=alloy.uns, name=alloy.name, family=alloy.family,
+        mechanical={
+            "yield_strength_mpa": alloy.yield_mpa,
+            "tensile_strength_mpa": alloy.tensile_mpa,
+            "elongation_pct": alloy.elongation_pct,
+            "elastic_modulus_gpa": alloy.elastic_modulus_gpa,
+        },
+        physical={"density_kg_m3": alloy.density_kg_m3},
+        thermal={
+            "conductivity_w_mk": alloy.thermal_conductivity_w_mk,
+            "max_service_temp_c": alloy.max_service_temp_c,
+        },
+        corrosion={"general_rating": alloy.corrosion_rating},
+        fabrication={
+            "weldability": alloy.weldability,
+            "relative_cost": alloy.relative_cost,
+        },
+        applications=alloy.typical_applications,
+        standards=[])

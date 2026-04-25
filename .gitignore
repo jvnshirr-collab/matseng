@@ -1,0 +1,29 @@
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local databases & env
+*.db
+*.sqlite
+*.sqlite3
+.env
+.env.local
+
+# IDE
+.vscode/
+.idea/
+
+# Build artefacts
+build/
+dist/
+*.egg-info/
+
+# Reports / scratch output
+output/
+*.pdf
+
+# Notebooks
+.ipynb_checkpoints/

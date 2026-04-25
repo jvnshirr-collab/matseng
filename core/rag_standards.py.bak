@@ -1,0 +1,2652 @@
+"""
+Standards RAG — Embedded knowledge base with TF-IDF semantic search and structured Q&A.
+No API keys required. All knowledge embedded as structured data.
+"""
+from __future__ import annotations
+import re
+import math
+from dataclasses import dataclass, field
+from typing import Optional
+
+
+# ---------------------------------------------------------------------------
+# Part 1: StandardChunk dataclass
+# ---------------------------------------------------------------------------
+
+@dataclass
+class StandardChunk:
+    standard: str       # e.g. "ASME VIII Div 1"
+    clause: str         # e.g. "UG-27(c)(1)"
+    title: str
+    text: str           # The requirement text (2-5 sentences)
+    keywords: list[str]
+    formula: Optional[str] = None
+    category: str = ""  # "pressure_vessel", "piping", "fatigue", "welding", "inspection", "corrosion"
+
+
+# ---------------------------------------------------------------------------
+# Part 2: STANDARDS_KB — 63 chunks covering ASME VIII, B31.3, IX, API, NACE, BS
+# ---------------------------------------------------------------------------
+
+STANDARDS_KB: list[StandardChunk] = [
+
+    # ------------------------------------------------------------------
+    # ASME VIII Div 1  (15 chunks)
+    # ------------------------------------------------------------------
+    StandardChunk(
+        standard="ASME VIII Div 1",
+        clause="UG-16(b)",
+        title="Minimum thickness",
+        text=(
+            "The minimum thickness of shells and heads, after forming and regardless of product form "
+            "and material, shall not be less than 1/16 in. (1.6 mm) exclusive of any corrosion "
+            "allowance."
+        ),
+        keywords=["minimum", "thickness", "shell", "head", "1/16", "1.6mm"],
+        category="pressure_vessel",
+    ),
+    StandardChunk(
+        standard="ASME VIII Div 1",
+        clause="UG-22",
+        title="Loadings",
+        text=(
+            "The following loadings shall be considered in designing a pressure vessel: internal or "
+            "external design pressure; weight of the vessel; superimposed static reactions from weight "
+            "of attached equipment; wind, snow, and seismic reactions; impact reactions; temperature "
+            "gradients and differential thermal expansion; abnormal pressures."
+        ),
+        keywords=["loading", "pressure", "weight", "wind", "seismic", "temperature", "design"],
+        category="pressure_vessel",
+    ),
+    StandardChunk(
+        standard="ASME VIII Div 1",
+        clause="UG-27(c)(1)",
+        title="Cylindrical shells — circumferential stress",
+        text=(
+            "The required thickness of a cylindrical shell under internal pressure is: "
+            "t = P*R / (S*E - 0.6*P), where t is minimum required thickness (in.), P is design "
+            "pressure (psi), R is inside radius (in.), S is maximum allowable stress (psi), E is "
+            "joint efficiency."
+        ),
+        keywords=["cylindrical", "shell", "thickness", "internal", "pressure", "formula", "UG-27", "hoop"],
+        formula="t = P·R / (S·E − 0.6·P)",
+        category="pressure_vessel",
+    ),
+    StandardChunk(
+        standard="ASME VIII Div 1",
+        clause="UG-27(c)(2)",
+        title="Cylindrical shells — outside radius basis",
+        text=(
+            "When the outside radius is used: t = P*Ro / (S*E + 0.4*P), where Ro is the outside "
+            "radius. This form is useful when dimensional drawings specify outside diameter rather "
+            "than inside diameter."
+        ),
+        keywords=["cylindrical", "shell", "outside", "radius", "thickness"],
+        formula="t = P·Ro / (S·E + 0.4·P)",
+        category="pressure_vessel",
+    ),
+    StandardChunk(
+        standard="ASME VIII Div 1",
+        clause="UG-32(d)",
+        title="Ellipsoidal heads",
+        text=(
+            "For ellipsoidal heads with a 2:1 ratio, the required thickness is: "
+            "t = P*D / (2*S*E - 0.2*P). For other ratios, use the factor K from Table UG-37. "
+            "The 2:1 head is the most common head geometry in pressure vessel fabrication."
+        ),
+        keywords=["ellipsoidal", "head", "thickness", "2:1", "formula"],
+        formula="t = P·D / (2·S·E − 0.2·P)",
+        category="pressure_vessel",
+    ),
+    StandardChunk(
+        standard="ASME VIII Div 1",
+        clause="UG-32(f)",
+        title="Hemispherical heads",
+        text=(
+            "The required thickness for a hemispherical head is: t = P*L / (2*S*E - 0.2*P), "
+            "where L is the inside spherical radius. For hemispherical heads with E=1.0, this is "
+            "approximately half the thickness required for a cylindrical shell."
+        ),
+        keywords=["hemispherical", "head", "sphere", "thickness"],
+        formula="t = P·L / (2·S·E − 0.2·P)",
+        category="pressure_vessel",
+    ),
+    StandardChunk(
+        standard="ASME VIII Div 1",
+        clause="UG-99(b)",
+        title="Hydrostatic test pressure",
+        text=(
+            "Vessels shall be subjected to a hydrostatic test pressure that is 1.3 times the maximum "
+            "allowable working pressure (MAWP) multiplied by the ratio of the allowable stress at test "
+            "temperature to the allowable stress at design temperature: "
+            "P_test = 1.3 × MAWP × (S_test/S_design)."
+        ),
+        keywords=["hydrostatic", "test", "pressure", "1.3", "MAWP", "proof"],
+        formula="P_test = 1.3 × MAWP × (S_test / S_design)",
+        category="pressure_vessel",
+    ),
+    StandardChunk(
+        standard="ASME VIII Div 1",
+        clause="UG-99(h)",
+        title="Pneumatic test",
+        text=(
+            "A pneumatic test at 1.1 times the MAWP may be substituted for the hydrostatic test only "
+            "when the vessel design or support makes filling with water impractical. Pneumatic testing "
+            "carries higher risk; appropriate precautions including a relief valve set at 1.1× MAWP "
+            "are required."
+        ),
+        keywords=["pneumatic", "test", "1.1", "MAWP", "gas", "pressure"],
+        formula="P_pneumatic = 1.1 × MAWP",
+        category="pressure_vessel",
+    ),
+    StandardChunk(
+        standard="ASME VIII Div 1",
+        clause="UG-37",
+        title="Reinforcement of openings",
+        text=(
+            "Openings in shells and formed heads must be reinforced. The required reinforcement area "
+            "= d × t_req × F, where d is the finished diameter of the opening, t_req is the required "
+            "shell thickness, and F is a correction factor (0.5 for nozzles at 45° or less). The "
+            "available reinforcement area within 2d of the nozzle centreline must equal or exceed the "
+            "required area."
+        ),
+        keywords=["reinforcement", "opening", "nozzle", "area"],
+        category="pressure_vessel",
+    ),
+    StandardChunk(
+        standard="ASME VIII Div 1",
+        clause="UG-45",
+        title="Nozzle neck thickness",
+        text=(
+            "Nozzle necks shall have a minimum thickness not less than the greater of: (a) the minimum "
+            "thickness required for pressure, and (b) the minimum thickness of the run pipe or vessel "
+            "shell at the nozzle attachment, but not greater than the minimum required thickness plus "
+            "6 mm."
+        ),
+        keywords=["nozzle", "neck", "thickness", "minimum"],
+        category="pressure_vessel",
+    ),
+    StandardChunk(
+        standard="ASME VIII Div 1",
+        clause="UCS-66",
+        title="Impact test requirements",
+        text=(
+            "Carbon and low-alloy steels in Parts UCS shall be impact tested per UG-84 when the "
+            "minimum design metal temperature (MDMT) is below the temperature shown in Fig UCS-66, "
+            "or when exemption conditions in UCS-66(b) are not met. MDMT exemptions apply based on "
+            "material specification, thickness, and reduced design stress."
+        ),
+        keywords=["impact", "test", "MDMT", "minimum", "temperature", "Charpy", "UCS-66", "toughness"],
+        category="pressure_vessel",
+    ),
+    StandardChunk(
+        standard="ASME VIII Div 1",
+        clause="UW-11",
+        title="Radiographic examination",
+        text=(
+            "Full radiography (100%) is required for Category A and B butt welds in: all pressure "
+            "vessels in lethal service, unfired steam boilers, vessels over 38 mm thickness, and "
+            "vessels when E=1.0 is used. Spot radiography (10%) permits E=0.85. No radiography "
+            "permits E=0.70."
+        ),
+        keywords=["radiography", "examination", "weld", "RT", "joint", "efficiency", "E=1.0"],
+        category="pressure_vessel",
+    ),
+    StandardChunk(
+        standard="ASME VIII Div 1",
+        clause="UG-28",
+        title="External pressure — shells",
+        text=(
+            "Cylindrical shells, spherical shells, and formed heads subject to external pressure shall "
+            "be designed per the procedure in UG-28 using the external pressure charts in Section II "
+            "Part D, Subpart 3. The design accounts for geometric imperfections and buckling."
+        ),
+        keywords=["external", "pressure", "buckling", "vacuum", "shell"],
+        category="pressure_vessel",
+    ),
+    StandardChunk(
+        standard="ASME VIII Div 1",
+        clause="UG-125",
+        title="Overpressure protection — general",
+        text=(
+            "All pressure vessels shall be protected by a pressure-relieving device (PRV, PSV, or "
+            "rupture disk) preventing pressure from rising more than 10% (16% for fire case, 21% for "
+            "multiple devices) above the MAWP. The required relieving capacity shall be calculated "
+            "per API 520."
+        ),
+        keywords=["PRV", "PSV", "relief", "valve", "overpressure", "protection", "rupture", "disk"],
+        category="pressure_vessel",
+    ),
+    StandardChunk(
+        standard="ASME VIII Div 1",
+        clause="Appendix-2",
+        title="Bolted flange connections",
+        text=(
+            "Rules for the design of bolted flange connections are given in Appendix 2. The design "
+            "requires: gasket seating check, operating condition check, bolt load calculation, flange "
+            "moment, and flange stress limits. Allowable flange stress equals the allowable design "
+            "stress S."
+        ),
+        keywords=["flange", "bolted", "gasket", "bolt", "nozzle", "connection", "sealing"],
+        category="pressure_vessel",
+    ),
+
+    # ------------------------------------------------------------------
+    # ASME VIII Div 2  (8 chunks)
+    # ------------------------------------------------------------------
+    StandardChunk(
+        standard="ASME VIII Div 2",
+        clause="4.3.3",
+        title="Cylindrical shells",
+        text=(
+            "The required thickness for a cylindrical shell under internal pressure is: "
+            "t = P*R / (S*E - 0.5*P), where the coefficient 0.5 differs from Div 1's 0.6, providing "
+            "slightly different results at high P/S ratios. Corrosion allowance is added explicitly."
+        ),
+        keywords=["cylindrical", "shell", "div2", "thickness"],
+        formula="t = P·R / (S·E − 0.5·P)",
+        category="pressure_vessel",
+    ),
+    StandardChunk(
+        standard="ASME VIII Div 2",
+        clause="5.2.2",
+        title="Stress categories and limits",
+        text=(
+            "Stresses are classified as: Pm (general primary membrane), Pb (primary bending), "
+            "PL (local primary membrane), Q (secondary), F (peak). Limits: Pm ≤ S, Pm+Pb ≤ 1.5S, "
+            "PL ≤ 1.5S, PL+Pb ≤ 1.5S, PL+Pb+Q ≤ 3S (SPS range)."
+        ),
+        keywords=["stress", "category", "Pm", "Pb", "Q", "limit", "elastic", "analysis", "SPS"],
+        category="pressure_vessel",
+    ),
+    StandardChunk(
+        standard="ASME VIII Div 2",
+        clause="4.4",
+        title="Design by analysis — elastic",
+        text=(
+            "The elastic analysis method requires computing stress components using FEA or closed-form "
+            "solutions, classifying stresses into ASME categories (Pm, Pb, Q, F), and comparing "
+            "against allowable limits from §5.2.2. Integration paths through the thickness are used "
+            "for stress linearization."
+        ),
+        keywords=["design", "analysis", "elastic", "FEA", "stress", "linearization"],
+        category="pressure_vessel",
+    ),
+    StandardChunk(
+        standard="ASME VIII Div 2",
+        clause="Table 3-F.1",
+        title="Fatigue design curves",
+        text=(
+            "Section VIII Div 2 provides polished bar fatigue curves for: carbon/low-alloy steel "
+            "(Su ≤ 552 MPa), austenitic stainless steel, and high-alloy steel. These curves incorporate "
+            "a factor of 2 on stress and 20 on cycles. The allowable number of cycles is read from the "
+            "applicable curve for the computed stress amplitude."
+        ),
+        keywords=["fatigue", "design", "curve", "cycles", "stress", "amplitude", "polished"],
+        category="fatigue",
+    ),
+    StandardChunk(
+        standard="ASME VIII Div 2",
+        clause="9.1",
+        title="Fracture mechanics",
+        text=(
+            "Part 9 provides fracture mechanics-based methods for assessing flaws. Equivalent to "
+            "Level 2 API 579. Requires material fracture toughness (KIc or J-integral), flaw "
+            "characterization, stress intensity factor calculation, and comparison against Kmat."
+        ),
+        keywords=["fracture", "mechanics", "flaw", "crack", "toughness", "K1c", "API579"],
+        category="fitness_for_service",
+    ),
+    StandardChunk(
+        standard="ASME VIII Div 2",
+        clause="3.F.4",
+        title="Allowable stress basis",
+        text=(
+            "Allowable stresses in ASME II-D are the minimum of: Su/3, Sy/1.5 (at temperature), "
+            "100% of Syt at temperature, 67% of the average stress to 1% creep in 100,000 hr, "
+            "80% of the minimum stress to rupture in 100,000 hr."
+        ),
+        keywords=["allowable", "stress", "basis", "Su", "Sy", "1/3", "safety", "factor"],
+        category="pressure_vessel",
+    ),
+    StandardChunk(
+        standard="ASME VIII Div 2",
+        clause="5.5.3",
+        title="Ratcheting assessment",
+        text=(
+            "Ratcheting (progressive incremental plastic deformation) shall be evaluated when "
+            "secondary stress range exceeds 3S. The elastic-plastic analysis or 3Sm criterion per "
+            "§5.5.3 shall be used. Ratcheting failure is a limit state that must be prevented."
+        ),
+        keywords=["ratcheting", "secondary", "stress", "3S", "plastic", "elastic"],
+        category="pressure_vessel",
+    ),
+    StandardChunk(
+        standard="ASME VIII Div 2",
+        clause="6.4",
+        title="Fatigue assessment — welded joints",
+        text=(
+            "Welded joints shall be assessed using the weld fatigue curves of Annex 3.F or equivalent "
+            "BS 7608 / IIW guidelines. The structural stress method or nominal stress method may be "
+            "used. Joint classification depends on weld geometry and loading direction."
+        ),
+        keywords=["weld", "fatigue", "assessment", "structural", "stress", "joint"],
+        category="fatigue",
+    ),
+
+    # ------------------------------------------------------------------
+    # ASME B31.3 Process Piping  (8 chunks)
+    # ------------------------------------------------------------------
+    StandardChunk(
+        standard="ASME B31.3",
+        clause="304.1.2",
+        title="Straight pipe under internal pressure",
+        text=(
+            "The minimum required wall thickness for straight pipe is: "
+            "t = P*D / (2*(S*E*W + P*Y)), where D is outside diameter, S is allowable stress, "
+            "E is weld quality factor, W is weld joint strength factor, Y is material coefficient "
+            "(0.4 for ferritic steel at T < 482°C)."
+        ),
+        keywords=["pipe", "wall", "thickness", "B31.3", "internal", "pressure", "formula"],
+        formula="t = P·D / (2·(S·E·W + P·Y))",
+        category="piping",
+    ),
+    StandardChunk(
+        standard="ASME B31.3",
+        clause="304.2",
+        title="Curved pipe and bends",
+        text=(
+            "The thickness of curved pipe (elbows and bends) shall be not less than the straight pipe "
+            "thickness calculated by §304.1.2 multiplied by the applicable intrados/extrados factors. "
+            "The bend factor depends on the bend radius ratio R/D."
+        ),
+        keywords=["elbow", "bend", "curved", "pipe", "intrados", "extrados", "thickness"],
+        category="piping",
+    ),
+    StandardChunk(
+        standard="ASME B31.3",
+        clause="319.4.1",
+        title="Flexibility analysis",
+        text=(
+            "A formal flexibility analysis is required if the configuration cannot be judged adequate "
+            "by comparison with systems of known adequacy, or if the pipe exceeds 65 mm NPS or 260°C "
+            "temperature change. The analysis must demonstrate that SL ≤ SA = f*(1.25*(Sc+Sh) - "
+            "SL_sustained)."
+        ),
+        keywords=["flexibility", "thermal", "expansion", "stress", "analysis", "SA", "allowable", "SL"],
+        category="piping",
+    ),
+    StandardChunk(
+        standard="ASME B31.3",
+        clause="323.2",
+        title="Material temperature limits",
+        text=(
+            "Materials shall be selected for use within their published temperature ranges. Carbon steel "
+            "SA-106B has a minimum temperature of -29°C without impact testing. Low temperature service "
+            "below -29°C requires SA-333 Gr.6 or similar impact-tested pipe. Maximum temperature for "
+            "CS is typically 427°C (800°F) before creep governs."
+        ),
+        keywords=["material", "temperature", "minimum", "maximum", "low", "temperature", "creep", "limit"],
+        category="piping",
+    ),
+    StandardChunk(
+        standard="ASME B31.3",
+        clause="331.1",
+        title="Heat treatment requirements",
+        text=(
+            "Preheat, post-weld heat treatment (PWHT), and heat treatment temperatures depend on "
+            "material P-number, base metal thickness, and operating temperature. PWHT is mandatory "
+            "for P-1 carbon steel welds over 19mm (3/4 in.) nominal thickness and for all P-4, "
+            "P-5 Cr-Mo alloy steels."
+        ),
+        keywords=["PWHT", "preheat", "heat", "treatment", "weld", "P-number", "post"],
+        category="welding",
+    ),
+    StandardChunk(
+        standard="ASME B31.3",
+        clause="341.3",
+        title="Examination requirements by service",
+        text=(
+            "The extent of examination depends on fluid service category: Category D (benign, "
+            "non-flammable) — visual only; Normal service — spot RT (5%); Severe cyclic service — "
+            "100% RT and liquid penetrant; High-pressure service — 100% radiography."
+        ),
+        keywords=["examination", "RT", "radiography", "service", "category", "cyclic", "inspection"],
+        category="inspection",
+    ),
+    StandardChunk(
+        standard="ASME B31.3",
+        clause="345",
+        title="Pressure testing",
+        text=(
+            "Piping systems shall be pressure tested after assembly. The hydrostatic test pressure is "
+            "1.5 times the design pressure at the point of minimum S/Smin ratio. Pneumatic test at "
+            "1.1 times design pressure is permitted for Category D service and when hydrostatic is "
+            "not practical."
+        ),
+        keywords=["pressure", "test", "hydrostatic", "pneumatic", "piping", "1.5", "1.1"],
+        formula="P_test_hydro = 1.5 × P_design × (S_test/S_design)",
+        category="piping",
+    ),
+    StandardChunk(
+        standard="ASME B31.3",
+        clause="302.3.5",
+        title="Allowable stress variations",
+        text=(
+            "The allowable stress may be increased by 33% for occasional loads (wind, earthquake, "
+            "pressure surge) provided the stresses in all other combinations do not exceed the basic "
+            "allowable. This occasional load allowance shall not be used to justify inadequate design."
+        ),
+        keywords=["allowable", "stress", "variation", "occasional", "wind", "earthquake", "33%"],
+        category="piping",
+    ),
+
+    # ------------------------------------------------------------------
+    # ASME IX Welding  (5 chunks)
+    # ------------------------------------------------------------------
+    StandardChunk(
+        standard="ASME IX",
+        clause="QW-200",
+        title="Welding procedure qualification",
+        text=(
+            "A welding procedure specification (WPS) and procedure qualification record (PQR) are "
+            "required for all production welds. The PQR documents the actual variables used during "
+            "testing. The WPS is the document used in production."
+        ),
+        keywords=["WPS", "PQR", "welding", "procedure", "qualification", "specification"],
+        category="welding",
+    ),
+    StandardChunk(
+        standard="ASME IX",
+        clause="QW-250",
+        title="Essential variables for SMAW",
+        text=(
+            "Essential variables for shielded metal arc welding include: P-number change, filler "
+            "metal F-number and A-number change, change in base metal thickness beyond qualification "
+            "range, change in electrical characteristics, position changes (for welder performance)."
+        ),
+        keywords=["essential", "variable", "SMAW", "P-number", "F-number", "qualification"],
+        category="welding",
+    ),
+    StandardChunk(
+        standard="ASME IX",
+        clause="QW-403",
+        title="P-number grouping",
+        text=(
+            "Base metals are assigned P-numbers to reduce the number of qualifications needed: "
+            "P-1 carbon steel, P-3 alloy steels up to 0.5Mo, P-4 1Cr-0.5Mo, P-5A 5Cr-0.5Mo, "
+            "P-5B 9Cr-1Mo (P91), P-6 martensitic SS, P-7 ferritic SS, P-8 austenitic SS, "
+            "P-41 copper, P-43 brass."
+        ),
+        keywords=["P-number", "base", "metal", "group", "qualification", "P-1", "P-8", "carbon", "stainless"],
+        category="welding",
+    ),
+    StandardChunk(
+        standard="ASME IX",
+        clause="QW-300",
+        title="Welder performance qualification",
+        text=(
+            "Each welder or welding operator must be qualified for each process to be used. "
+            "Qualification range is limited by: position, thickness tested (limited to 2× tested "
+            "thickness), P-number, and backing. A welder loses qualification if they have not welded "
+            "with that process for 6 months."
+        ),
+        keywords=["welder", "qualification", "performance", "position", "6-month", "continuity"],
+        category="welding",
+    ),
+    StandardChunk(
+        standard="ASME IX",
+        clause="QW-451",
+        title="Qualification thickness limits",
+        text=(
+            "The production weld thickness qualified by a test coupon depends on the coupon thickness: "
+            "T < 6 mm qualifies up to 2T; 6 to 38 mm qualifies 6 mm to 2T; T > 38 mm qualifies "
+            "5 mm to 2T (or 200 mm max for P-1 to P-6 materials)."
+        ),
+        keywords=["thickness", "range", "qualification", "coupon", "production", "test"],
+        category="welding",
+    ),
+
+    # ------------------------------------------------------------------
+    # API 579 / BS 7910 Fitness for Service  (10 chunks)
+    # ------------------------------------------------------------------
+    StandardChunk(
+        standard="BS 7910",
+        clause="7.1",
+        title="Level of assessment",
+        text=(
+            "Three levels of assessment are defined: Level 1 (conservative, no material data needed), "
+            "Level 2 (normal engineering assessment using fracture toughness), Level 3 (most detailed, "
+            "elastic-plastic or ductile tearing). Higher levels provide less conservatism but require "
+            "more data."
+        ),
+        keywords=["level", "assessment", "1", "2", "3", "conservative", "fracture", "API579"],
+        category="fitness_for_service",
+    ),
+    StandardChunk(
+        standard="BS 7910",
+        clause="9.3",
+        title="Level 1 FAD equation",
+        text=(
+            "The Level 1 Failure Assessment Diagram (FAD) is defined by: "
+            "Kr = 1 - 0.14*Lr^2 * (0.3 + 0.7*exp(-0.65*Lr^6)) for Lr ≤ Lr_max, and Kr = 0 for "
+            "Lr > Lr_max. The assessment point (Lr, Kr) must lie within the FAD boundary for the "
+            "component to be safe."
+        ),
+        keywords=["FAD", "failure", "assessment", "diagram", "Level1", "Kr", "Lr", "equation"],
+        formula="Kr = (1 - 0.14·Lr²)·(0.3 + 0.7·exp(−0.65·Lr⁶))",
+        category="fitness_for_service",
+    ),
+    StandardChunk(
+        standard="BS 7910",
+        clause="9.4",
+        title="Plastic collapse — Lr_max",
+        text=(
+            "The maximum load ratio Lr_max limits the FAD to plastic collapse: "
+            "Lr_max = (sigma_y + sigma_u) / (2 * sigma_y). For materials where sigma_u/sigma_y > 1.35, "
+            "Lr_max may be limited to avoid ductile tearing instability."
+        ),
+        keywords=["Lr_max", "plastic", "collapse", "limit", "yield", "ultimate", "ratio"],
+        formula="Lr_max = (σy + σu) / (2·σy)",
+        category="fitness_for_service",
+    ),
+    StandardChunk(
+        standard="BS 7910",
+        clause="Annex-B4.3.1",
+        title="Surface crack SIF",
+        text=(
+            "For a semi-elliptical surface crack under tension: K = sigma * F * sqrt(pi*a), "
+            "where a is the crack depth, F is a correction factor accounting for crack aspect ratio, "
+            "surface, finite width, and stress gradient. For a/2c = 0.5, F ≈ 1.12 at the deepest "
+            "point."
+        ),
+        keywords=["surface", "crack", "SIF", "stress", "intensity", "factor", "semi-elliptical", "K"],
+        formula="K = σ·F·√(π·a)",
+        category="fitness_for_service",
+    ),
+    StandardChunk(
+        standard="API 579",
+        clause="9.4.2",
+        title="Level 2 FAD — material specific",
+        text=(
+            "The Level 2 FAD uses the actual stress-strain curve of the material: "
+            "Kr = [1 - 0.14*(Lr^2)] * [0.3 + 0.7*exp(-0.65*Lr^6)] with Lr calculated from "
+            "reference stress. For Lr > 1.0, the FAD falls rapidly, indicating plastic collapse "
+            "governs."
+        ),
+        keywords=["Level2", "FAD", "material", "specific", "stress", "strain", "curve"],
+        category="fitness_for_service",
+    ),
+    StandardChunk(
+        standard="BS 7910",
+        clause="11.3",
+        title="Corrosion defect assessment",
+        text=(
+            "Metal loss from general or local corrosion is assessed by calculating the remaining "
+            "ligament and checking against the minimum required thickness. For external corrosion in "
+            "pipelines, the RSTRENG or modified API 579 method accounts for the spatial distribution "
+            "of wall loss."
+        ),
+        keywords=["corrosion", "metal", "loss", "assessment", "ligament", "RSTRENG", "pipeline"],
+        category="fitness_for_service",
+    ),
+    StandardChunk(
+        standard="BS 7910",
+        clause="Annex-F",
+        title="Fracture toughness from Charpy",
+        text=(
+            "When direct K_mat measurements are unavailable, K_mat may be estimated from Charpy impact "
+            "energy using the Barsom-Rolfe correlation or the Master Curve approach. For ferritic steels: "
+            "K_mat ≈ 12 * sqrt(CVN * 1000) MPa√mm, where CVN is in Joules."
+        ),
+        keywords=["fracture", "toughness", "Charpy", "CVN", "Barsom", "Rolfe", "correlation", "K_mat"],
+        formula="K_mat ≈ 12·√(CVN·1000)",
+        category="fitness_for_service",
+    ),
+    StandardChunk(
+        standard="API 579",
+        clause="2.4",
+        title="Flaw characterization",
+        text=(
+            "Flaws shall be characterized as planar (cracks, lack of fusion) or volumetric (porosity, "
+            "inclusions). Planar flaws are more severe and require fracture mechanics assessment. "
+            "Flaw dimensions are measured as: 2c (surface length), a (depth). Interaction rules apply "
+            "when multiple flaws are close."
+        ),
+        keywords=["flaw", "crack", "characterization", "planar", "volumetric", "surface", "depth", "interaction"],
+        category="fitness_for_service",
+    ),
+    StandardChunk(
+        standard="API 579",
+        clause="12",
+        title="Dents and gouges",
+        text=(
+            "Dent-gouge combinations in pipelines shall be assessed per API 579 Part 12. A dent "
+            "combined with a gouge (mechanical damage) is more severe than either alone. The failure "
+            "pressure is estimated from the gouge depth and the dent strain."
+        ),
+        keywords=["dent", "gouge", "pipeline", "mechanical", "damage", "strain", "failure"],
+        category="fitness_for_service",
+    ),
+    StandardChunk(
+        standard="BS 7910",
+        clause="A.3",
+        title="Residual stress",
+        text=(
+            "Residual stresses from welding shall be included in the stress intensity factor "
+            "calculation. In the absence of measurement data, conservative assumptions are: tension "
+            "residual stress equal to the yield strength of the weld metal for as-welded joints. "
+            "PWHT reduces residual stress to ~30% of yield."
+        ),
+        keywords=["residual", "stress", "weld", "PWHT", "assumption", "conservative"],
+        category="fitness_for_service",
+    ),
+
+    # ------------------------------------------------------------------
+    # API 510 / 580 / 581 Inspection  (8 chunks)
+    # ------------------------------------------------------------------
+    StandardChunk(
+        standard="API 510",
+        clause="6.3",
+        title="Management of change",
+        text=(
+            "A documented management of change (MOC) system is required for all modifications to "
+            "pressure vessels. MOC review must ensure that: design changes comply with the applicable "
+            "construction code, fitness-for-service is maintained, and inspection requirements are "
+            "updated."
+        ),
+        keywords=["MOC", "management", "change", "modification", "documentation", "review"],
+        category="inspection",
+    ),
+    StandardChunk(
+        standard="API 510",
+        clause="7.3.2",
+        title="Internal inspection intervals",
+        text=(
+            "Internal or on-stream inspection of pressure vessels shall occur at intervals not "
+            "exceeding one-half the remaining corrosion allowance life or 10 years, whichever is less. "
+            "For unknown corrosion rates, the initial inspection interval shall not exceed 5 years."
+        ),
+        keywords=["inspection", "interval", "internal", "10-year", "half-life", "API510"],
+        category="inspection",
+    ),
+    StandardChunk(
+        standard="API 510",
+        clause="8.1.5",
+        title="Retirement thickness",
+        text=(
+            "When measured wall thickness reaches the retirement thickness (minimum required thickness "
+            "plus any remaining corrosion allowance needed for the next inspection interval), the "
+            "vessel shall be repaired, re-rated, or retired from service."
+        ),
+        keywords=["retirement", "thickness", "minimum", "required", "repair", "re-rate"],
+        category="inspection",
+    ),
+    StandardChunk(
+        standard="API 580",
+        clause="7",
+        title="Probability of failure",
+        text=(
+            "PoF is assessed using the generic failure frequency (GFF) from equipment type, adjusted "
+            "by a damage factor (DF) reflecting damage mechanism severity and inspection effectiveness, "
+            "and a management systems factor (FMS). PoF = GFF × DF × FMS."
+        ),
+        keywords=["PoF", "probability", "failure", "GFF", "damage", "factor", "API580", "RBI"],
+        category="inspection",
+    ),
+    StandardChunk(
+        standard="API 580",
+        clause="8",
+        title="Consequence of failure categories",
+        text=(
+            "CoF categories A-E reflect the severity of failure consequences: personnel safety, "
+            "environmental impact, and business interruption. Category A (highest) represents toxic "
+            "releases or major fires. CoF is typically expressed as affected area (m²) or financial ($)."
+        ),
+        keywords=["CoF", "consequence", "failure", "category", "API580", "toxic", "fire", "impact"],
+        category="inspection",
+    ),
+    StandardChunk(
+        standard="API 581",
+        clause="4",
+        title="Damage factor calculation",
+        text=(
+            "The damage factor DF quantifies the likelihood of damage relative to a generic baseline. "
+            "DF depends on: damage mechanism (corrosion, cracking, fatigue), inspection history, and "
+            "NDE method effectiveness. Higher DF values indicate more likely damage."
+        ),
+        keywords=["damage", "factor", "DF", "API581", "mechanism", "corrosion", "cracking", "NDE"],
+        category="inspection",
+    ),
+    StandardChunk(
+        standard="API 581",
+        clause="Table 3.1",
+        title="Generic failure frequencies",
+        text=(
+            "Generic failure frequencies (GFF) per equipment type: pressure vessels 8×10⁻⁶/yr, "
+            "heat exchangers 3×10⁻⁵/yr, small bore piping (<75mm) 1×10⁻⁵/yr, large bore piping "
+            "3×10⁻⁶/yr, pumps 2×10⁻⁴/yr, tanks 1×10⁻⁵/yr, compressors 1×10⁻⁴/yr."
+        ),
+        keywords=["GFF", "generic", "failure", "frequency", "equipment", "API581", "baseline"],
+        category="inspection",
+    ),
+    StandardChunk(
+        standard="API 581",
+        clause="5",
+        title="Consequence area estimation",
+        text=(
+            "The consequence area for a leak is estimated based on: fluid inventory, release rate, "
+            "fluid phase (gas/liquid), flash fraction, and ignition probability. Area for toxic "
+            "release uses dispersion modelling; area for flammable release uses fire/explosion models."
+        ),
+        keywords=["consequence", "area", "release", "flammable", "toxic", "ignition", "dispersion"],
+        category="inspection",
+    ),
+
+    # ------------------------------------------------------------------
+    # NACE / ISO Corrosion  (5 chunks)
+    # ------------------------------------------------------------------
+    StandardChunk(
+        standard="NACE MR0175/ISO 15156",
+        clause="7.1",
+        title="Hardness limits for sour service",
+        text=(
+            "For sour (H2S-containing) service per NACE MR0175/ISO 15156: carbon and low-alloy steels "
+            "shall have hardness ≤ 22 HRC (250 HV, 237 HB). This applies to base metal, weld metal, "
+            "and heat-affected zone. Higher hardness increases susceptibility to sulfide stress cracking "
+            "(SSC)."
+        ),
+        keywords=["sour", "hardness", "HRC", "HV", "H2S", "SSC", "NACE", "MR0175", "limit"],
+        category="corrosion",
+    ),
+    StandardChunk(
+        standard="NACE MR0175/ISO 15156",
+        clause="9",
+        title="Austenitic stainless steels in H2S",
+        text=(
+            "Austenitic stainless steels are acceptable for H2S service when: (a) at or below the "
+            "hardness limit for the alloy, (b) the chloride level and temperature do not promote SCC "
+            "per the applicable regions in the standard. 316L and 317L are acceptable in many sour "
+            "conditions."
+        ),
+        keywords=["austenitic", "stainless", "H2S", "sour", "chloride", "SCC", "316L", "acceptable"],
+        category="corrosion",
+    ),
+    StandardChunk(
+        standard="NACE SP0169",
+        clause="6.3",
+        title="Cathodic protection criteria",
+        text=(
+            "The criterion for adequate cathodic protection of buried steel structures is a "
+            "pipe-to-soil potential of -850 mV (CSE) or more negative (instant-off). Alternatively, "
+            "a 100 mV polarisation shift criterion or evidence of polarisation current flowing may "
+            "be used."
+        ),
+        keywords=["cathodic", "protection", "CP", "potential", "850mV", "buried", "pipeline", "soil"],
+        category="corrosion",
+    ),
+    StandardChunk(
+        standard="NACE TM0177",
+        clause="Method A",
+        title="Sulfide stress cracking — tensile test",
+        text=(
+            "NACE TM0177 Method A tests for resistance to SSC using uniaxial tensile specimens loaded "
+            "to 80% or 100% of SMYS in NACE Solution A (5% NaCl + 0.5% acetic acid + H2S). No failure "
+            "in 720 hours at ambient temperature qualifies the material."
+        ),
+        keywords=["SSC", "sulfide", "stress", "cracking", "tensile", "TM0177", "720-hour", "NACE"],
+        category="corrosion",
+    ),
+    StandardChunk(
+        standard="ISO 15156",
+        clause="Table A.2",
+        title="CRA materials for sour service",
+        text=(
+            "Corrosion-resistant alloys (CRAs) for sour service are qualified based on maximum "
+            "temperature, H2S partial pressure, and chloride concentration. 316L SS is acceptable up "
+            "to 60°C in mild sour conditions. Duplex 2205 and 2507 extend the envelope to higher "
+            "temperatures."
+        ),
+        keywords=["CRA", "corrosion", "resistant", "alloy", "sour", "temperature", "duplex", "316L", "qualification"],
+        category="corrosion",
+    ),
+
+    # ------------------------------------------------------------------
+    # BS 7608 Fatigue Welded Details  (4 chunks)
+    # ------------------------------------------------------------------
+    StandardChunk(
+        standard="BS 7608",
+        clause="4",
+        title="Joint classification",
+        text=(
+            "Welded details are classified by fatigue category (Class B through W) based on joint "
+            "geometry, weld type, and stress direction relative to the weld. Class B (parent metal) "
+            "has the highest fatigue strength; Class W (weld root failure in fillet welds) has the "
+            "lowest. Classification tables give the applicable class for each joint type."
+        ),
+        keywords=["fatigue", "class", "joint", "B", "C", "D", "E", "F", "G", "W", "weld", "classification"],
+        category="fatigue",
+    ),
+    StandardChunk(
+        standard="BS 7608",
+        clause="Table 2",
+        title="Fatigue strength at 2×10⁶ cycles",
+        text=(
+            "Characteristic fatigue strengths at 2×10⁶ cycles: Class B=100 MPa, Class C=78 MPa, "
+            "Class D=53 MPa, Class E=47 MPa, Class F=40 MPa, Class F2=35 MPa, Class G=29 MPa, "
+            "Class W=25 MPa. These are 95% survival stress ranges (mean-2σ)."
+        ),
+        keywords=["fatigue", "strength", "2e6", "cycles", "MPa", "class", "characteristic"],
+        category="fatigue",
+    ),
+    StandardChunk(
+        standard="BS 7608",
+        clause="8",
+        title="Cumulative damage — Miner's rule",
+        text=(
+            "Miner's rule for cumulative fatigue damage: D = Σ(ni/Ni) where ni is the number of "
+            "applied cycles at stress range i, and Ni is the number of cycles to failure at that "
+            "stress range from the S-N curve. Failure is predicted when D ≥ 1.0."
+        ),
+        keywords=["Miner", "cumulative", "damage", "rule", "D", "fatigue", "cycles"],
+        formula="D = Σ(ni / Ni) ≤ 1.0",
+        category="fatigue",
+    ),
+    StandardChunk(
+        standard="BS 7608",
+        clause="9",
+        title="Inspection and quality",
+        text=(
+            "The class of a welded detail may be improved by one class if the weld is dressed by "
+            "grinding or TIG dressing to remove stress concentrations. Surface defects shall be "
+            "repaired. For weld quality level B (highest), toe grinding to Class D is achievable "
+            "in well-controlled fabrication."
+        ),
+        keywords=["inspection", "quality", "grinding", "TIG", "dressing", "improvement", "class", "weld"],
+        category="fatigue",
+    ),
+
+    # ------------------------------------------------------------------
+    # Additional chunks to bring total well above 60
+    # ------------------------------------------------------------------
+
+    # ASME VIII Div 1 — extra
+    StandardChunk(
+        standard="ASME VIII Div 1",
+        clause="UG-84",
+        title="Charpy impact testing procedure",
+        text=(
+            "Charpy V-notch impact tests shall be performed at or below the MDMT using specimens "
+            "machined per ASTM A370. The minimum average absorbed energy for full-size 10×10 mm "
+            "specimens is 20 J (15 ft-lb) lateral expansion criterion may also apply. Three specimens "
+            "per heat are required with no single value below two-thirds of the average."
+        ),
+        keywords=["Charpy", "impact", "test", "CVN", "MDMT", "energy", "toughness", "ASTM"],
+        category="pressure_vessel",
+    ),
+    StandardChunk(
+        standard="ASME VIII Div 1",
+        clause="UG-53",
+        title="Stiffening rings for external pressure",
+        text=(
+            "Stiffening rings used to resist external pressure shall be attached to the shell by "
+            "continuous or intermittent fillet welds. The required moment of inertia of the combined "
+            "ring-shell cross-section is calculated from the external pressure design charts. Rings "
+            "must extend around the full circumference."
+        ),
+        keywords=["stiffening", "ring", "external", "pressure", "moment", "inertia", "buckling"],
+        category="pressure_vessel",
+    ),
+    StandardChunk(
+        standard="ASME VIII Div 1",
+        clause="UG-141",
+        title="Combination of pressure-relieving devices",
+        text=(
+            "When two or more pressure-relieving devices are used, the set pressures shall not exceed "
+            "MAWP for the first device and 1.05× MAWP for additional devices. For fire contingency, "
+            "any device may be set up to 1.1× MAWP. The combined capacity of all devices must meet "
+            "the maximum required relieving rate."
+        ),
+        keywords=["PRV", "combination", "set", "pressure", "fire", "contingency", "capacity", "multiple"],
+        category="pressure_vessel",
+    ),
+
+    # ASME B31.3 — extra
+    StandardChunk(
+        standard="ASME B31.3",
+        clause="306.1",
+        title="Pipe flanges — standard pressure-temperature ratings",
+        text=(
+            "Flanges shall conform to standards listed in Table 326.1. ASME B16.5 flanges are rated "
+            "in Class 150, 300, 600, 900, 1500, and 2500. The pressure-temperature rating must be "
+            "equal to or greater than the design conditions. Ratings are material-group dependent."
+        ),
+        keywords=["flange", "rating", "B16.5", "class", "pressure", "temperature", "300", "600"],
+        category="piping",
+    ),
+    StandardChunk(
+        standard="ASME B31.3",
+        clause="320.2",
+        title="Stress intensification factors",
+        text=(
+            "Stress intensification factors (SIF or i-factors) account for the stress-raising effect "
+            "of fittings compared to straight pipe. SIFs are tabulated in Appendix D for bends, "
+            "tees, reducers, and other components. The in-plane and out-of-plane SIFs may differ."
+        ),
+        keywords=["SIF", "stress", "intensification", "factor", "fitting", "bend", "tee", "piping"],
+        category="piping",
+    ),
+
+    # ASME IX — extra
+    StandardChunk(
+        standard="ASME IX",
+        clause="QW-100.1",
+        title="General weld procedure requirements",
+        text=(
+            "The purpose of welding procedure qualification is to determine that the weldment "
+            "proposed for construction is capable of providing the required properties. It is not "
+            "the intent to duplicate the workmanship requirements of the final construction weld. "
+            "The WPS must cover all variables for the production weld."
+        ),
+        keywords=["WPS", "procedure", "qualification", "workmanship", "properties", "construction"],
+        category="welding",
+    ),
+
+    # API 580 / 581 — extra
+    StandardChunk(
+        standard="API 580",
+        clause="9",
+        title="Risk matrix and risk ranking",
+        text=(
+            "Risk is the product of PoF × CoF and is plotted on a risk matrix. High-risk items "
+            "(top-right of matrix) are prioritised for inspection or mitigation. The risk matrix "
+            "may be expressed in qualitative (5×5 letter categories) or semi-quantitative terms. "
+            "RBI plans shall be reviewed at each turnaround."
+        ),
+        keywords=["risk", "matrix", "ranking", "RBI", "PoF", "CoF", "inspection", "priority"],
+        category="inspection",
+    ),
+    StandardChunk(
+        standard="API 581",
+        clause="6",
+        title="Thinning damage factor",
+        text=(
+            "The thinning damage factor accounts for general and local metal loss by corrosion or "
+            "erosion. It is calculated from: the corrosion rate (mm/yr), the time to next inspection, "
+            "and the current wall thickness. The damage factor increases non-linearly as the "
+            "retirement thickness is approached."
+        ),
+        keywords=["thinning", "corrosion", "damage", "factor", "erosion", "wall", "metal", "loss"],
+        category="inspection",
+    ),
+
+    # NACE — extra
+    StandardChunk(
+        standard="NACE SP0502",
+        clause="5",
+        title="Pipeline external corrosion direct assessment",
+        text=(
+            "ECDA (External Corrosion Direct Assessment) is a structured process for evaluating "
+            "external corrosion on buried pipelines: (1) pre-assessment, (2) indirect examination "
+            "(DCVG, CIPS), (3) direct examination at selected excavation sites, (4) post-assessment "
+            "and re-assessment interval determination."
+        ),
+        keywords=["ECDA", "external", "corrosion", "direct", "assessment", "pipeline", "DCVG", "CIPS"],
+        category="corrosion",
+    ),
+    StandardChunk(
+        standard="NACE MR0175/ISO 15156",
+        clause="8.2",
+        title="Low-alloy steel hardness HAZ",
+        text=(
+            "In the heat-affected zone (HAZ) of welds in carbon and low-alloy steels, hardness shall "
+            "not exceed 250 HV10. Controlling heat input, using preheat, and applying PWHT are the "
+            "primary methods for achieving this requirement. Micro-alloyed steels require special "
+            "attention due to hardenability."
+        ),
+        keywords=["HAZ", "hardness", "weld", "low-alloy", "PWHT", "250HV", "sour", "heat-affected"],
+        category="corrosion",
+    ),
+
+    # Fatigue — extra
+    StandardChunk(
+        standard="ASME VIII Div 2",
+        clause="5.5.2",
+        title="Fatigue screening criteria",
+        text=(
+            "A vessel need not be designed for fatigue if it passes the screening criteria of "
+            "§5.5.2: total number of pressure cycles < 1000, temperature difference ΔT < 28°C "
+            "between connected components, or stress range from mechanical loads < Sa from the "
+            "design fatigue curve at 10⁶ cycles. If not exempt, a detailed fatigue analysis is "
+            "required."
+        ),
+        keywords=["fatigue", "screening", "exemption", "cycles", "temperature", "mechanical", "Sa"],
+        category="fatigue",
+    ),
+    StandardChunk(
+        standard="BS 7608",
+        clause="6",
+        title="Variable amplitude loading — rainflow",
+        text=(
+            "For variable amplitude loading, the stress range histogram shall be derived using "
+            "rainflow cycle counting (ASTM E1049). The resulting distribution is used with Miner's "
+            "rule and the applicable S-N curve. A cut-off limit at 0.4× the constant amplitude "
+            "fatigue limit may be applied."
+        ),
+        keywords=["variable", "amplitude", "rainflow", "cycle", "counting", "histogram", "Miner", "cut-off"],
+        category="fatigue",
+    ),
+
+    # Fracture/FFS extra
+    StandardChunk(
+        standard="API 579",
+        clause="3.4",
+        title="General metal loss assessment",
+        text=(
+            "General metal loss (uniform thinning) is assessed at Level 1 by comparing remaining "
+            "thickness to the minimum required thickness. At Level 2, the remaining life is "
+            "calculated from measured corrosion rate and retirement thickness. The minimum measured "
+            "thickness shall include a corrosion allowance for the remaining service life."
+        ),
+        keywords=["metal", "loss", "thinning", "assessment", "remaining", "thickness", "corrosion", "rate"],
+        category="fitness_for_service",
+    ),
+    StandardChunk(
+        standard="API 579",
+        clause="6.4",
+        title="Pitting corrosion assessment",
+        text=(
+            "Pitting corrosion is assessed by characterising the pit depth distribution and "
+            "comparing the equivalent through-wall flaw to the fracture mechanics acceptance criteria. "
+            "The Pitting Damage Factor accounts for the spatial density and depth of pits. "
+            "Dense pitting may be treated as general thinning."
+        ),
+        keywords=["pitting", "corrosion", "pit", "depth", "assessment", "density", "fracture", "FFS"],
+        category="fitness_for_service",
+    ),
+
+    # ------------------------------------------------------------------
+    # API 650 — Welded Steel Tanks for Oil Storage  (10 chunks)
+    # ------------------------------------------------------------------
+    StandardChunk(
+        standard="API 650",
+        clause="5.6",
+        title="Shell design — annular plate method",
+        text=(
+            "Shell plate thickness for API 650 tanks is calculated by the one-foot method: "
+            "t = 4.9D(H-0.3)G / S_d + CA, where D is tank diameter in metres, H is design liquid "
+            "height in metres, G is specific gravity of the stored liquid, and S_d is the allowable "
+            "design stress (2/3 of yield or 2/5 of tensile, whichever is less). "
+            "The one-foot method is applicable to tanks up to 60 m diameter."
+        ),
+        keywords=["shell", "thickness", "tank", "API650", "one-foot", "design", "stress", "liquid"],
+        formula="t = 4.9D(H-0.3)G / S_d + CA",
+        category="pressure_vessel",
+    ),
+    StandardChunk(
+        standard="API 650",
+        clause="5.4",
+        title="Annular plate requirements",
+        text=(
+            "The bottom annular plate shall have a minimum width of 600 mm beyond the shell. "
+            "Annular plates shall not be less than 6 mm thick. "
+            "If the first shell course thickness exceeds 13 mm, the annular plate thickness must "
+            "increase per API 650 Table 5-1a to match shell load. "
+            "Annular plate radial width shall be at least 450 mm inside the shell."
+        ),
+        keywords=["annular", "plate", "bottom", "width", "thickness", "tank", "API650"],
+        category="pressure_vessel",
+    ),
+    StandardChunk(
+        standard="API 650",
+        clause="5.9",
+        title="Wind girder design",
+        text=(
+            "Open-top tanks shall be provided with a top wind girder to maintain shell roundness. "
+            "The required section modulus Z = D²H / 17 (US units) where D is diameter (ft) and "
+            "H is the height of the unstiffened shell (ft). "
+            "Intermediate wind girders may be required on tall tanks to prevent buckling under "
+            "wind-induced external pressure per ASCE 7 wind speed requirements."
+        ),
+        keywords=["wind", "girder", "stiffener", "buckling", "tank", "API650", "roundness"],
+        category="pressure_vessel",
+    ),
+    StandardChunk(
+        standard="API 650",
+        clause="5.10",
+        title="Roof design — cone, dome and floating",
+        text=(
+            "Fixed cone roofs shall have a minimum slope of 1:16 (approx 3.6°). "
+            "Supported cone roofs use rafter framing; self-supporting cones require minimum "
+            "thickness of 5 mm. Dome roofs require radius of curvature 0.8D to 1.2D. "
+            "Internal floating roofs reduce vapour emissions and shall rest on liquid with "
+            "minimum 150 mm freeboard per API 650 Appendix H."
+        ),
+        keywords=["roof", "cone", "dome", "floating", "tank", "API650", "slope", "vapour"],
+        category="pressure_vessel",
+    ),
+    StandardChunk(
+        standard="API 650",
+        clause="4.2",
+        title="Foundation requirements",
+        text=(
+            "Tank foundations shall be designed to distribute the hydrostatic test load (water-filled "
+            "tank) without excessive settlement or differential settlement. "
+            "Gravel or sand ring pads are common for smaller tanks; concrete ring walls or slab "
+            "foundations for large tanks. Differential settlement shall not exceed 1:500 across "
+            "the tank diameter per API 653 operational limits."
+        ),
+        keywords=["foundation", "settlement", "tank", "API650", "concrete", "gravel", "load"],
+        category="pressure_vessel",
+    ),
+    StandardChunk(
+        standard="API 650",
+        clause="5.7",
+        title="Nozzle reinforcement in storage tanks",
+        text=(
+            "Shell nozzles in API 650 tanks are reinforced per Section 5.7 area replacement "
+            "method, similar to ASME UG-37. The required replacement area equals the area removed "
+            "from the shell. Reinforcement may be from excess shell thickness, nozzle wall, or a "
+            "separate reinforcing pad. Nozzle necks shall project at least 25 mm inside the shell "
+            "when used as suction connections."
+        ),
+        keywords=["nozzle", "reinforcement", "tank", "API650", "area", "replacement", "shell"],
+        category="pressure_vessel",
+    ),
+    StandardChunk(
+        standard="API 650",
+        clause="5.3",
+        title="Material requirements for tank shells",
+        text=(
+            "API 650 permits ASTM A36, A283 Grade C/D, A285 Grade C, A131, A516 Grades 55–70, "
+            "and A572 Grade 50 for tank shells. "
+            "Higher-strength steels (A537, A633) may be used with purchaser approval. "
+            "All materials shall meet minimum Charpy impact requirements when design metal "
+            "temperature is below -29°C. Killed, fine-grain practice steel is required for "
+            "design temperatures below -18°C."
+        ),
+        keywords=["material", "A36", "A516", "A283", "A572", "tank", "API650", "Charpy", "impact"],
+        category="pressure_vessel",
+    ),
+    StandardChunk(
+        standard="API 650",
+        clause="12",
+        title="Inspection requirements (API 653 reference)",
+        text=(
+            "New tank inspection per API 650 Section 12 requires hydrostatic test at full design "
+            "liquid height with water. Visual inspection of all welds and shell plates. "
+            "Magnetic particle or liquid penetrant examination of bottom weld seams. "
+            "In-service tanks are inspected per API 653: external inspection every 5 years, "
+            "internal inspection on remaining-life basis (max 20 years or based on corrosion rate)."
+        ),
+        keywords=["inspection", "hydrostatic", "test", "API650", "API653", "weld", "visual"],
+        category="inspection",
+    ),
+    StandardChunk(
+        standard="API 650",
+        clause="Appendix I",
+        title="Cathodic protection for tank bottoms",
+        text=(
+            "API 650 Appendix I covers cathodic protection (CP) for aboveground storage tank "
+            "external bottom surfaces. Impressed current or sacrificial anode systems are used. "
+            "Design current density of 10–20 mA/m² is typical for bare steel. "
+            "Reference electrodes shall be placed at regular intervals under the tank floor. "
+            "Potential criterion: -850 mV vs Cu/CuSO4 reference electrode (instant-off)."
+        ),
+        keywords=["cathodic", "protection", "CP", "tank", "API650", "anode", "impressed", "current"],
+        category="corrosion",
+    ),
+    StandardChunk(
+        standard="API 650",
+        clause="5.6.3",
+        title="Shell course thickness by liquid level",
+        text=(
+            "Each shell course is sized for the liquid head at the bottom of that course. "
+            "The required design thickness uses design liquid level H from the bottom of the "
+            "shell course; the test thickness uses H from the top of the shell. "
+            "Minimum shell thickness: 5 mm for tanks ≤15 m diameter, 6 mm for 15–36 m, "
+            "8 mm for 36–60 m, 10 mm for >60 m diameter."
+        ),
+        keywords=["shell", "course", "thickness", "liquid", "level", "API650", "diameter"],
+        category="pressure_vessel",
+    ),
+
+    # ------------------------------------------------------------------
+    # API 620 — Low-Pressure Storage Tanks  (5 chunks)
+    # ------------------------------------------------------------------
+    StandardChunk(
+        standard="API 620",
+        clause="3.1",
+        title="Design pressure limits for low-pressure tanks",
+        text=(
+            "API 620 covers low-pressure storage tanks with design pressure from 17 kPa (2.5 psig) "
+            "to 103 kPa (15 psig) for gases or vapours, or mixed liquid-gas service. "
+            "Tanks operating above 103 kPa shall be designed per ASME Section VIII Division 1. "
+            "API 620 tanks may be designed for vacuum (external pressure) conditions. "
+            "Full-containment LNG tanks per API 620 Appendix Q may operate at cryogenic temperatures."
+        ),
+        keywords=["API620", "low-pressure", "storage", "tank", "design", "pressure", "15psig"],
+        category="pressure_vessel",
+    ),
+    StandardChunk(
+        standard="API 620",
+        clause="4.2",
+        title="Large diameter tank design rules",
+        text=(
+            "API 620 is used for large field-erected tanks, typically above 36 m diameter, "
+            "where field fabrication is required. Shell design uses membrane theory with "
+            "full weld joint efficiency E=1.0 for double-welded butt joints. "
+            "Roof and bottom plates are designed for the design pressure plus liquid head. "
+            "Stiffening rings are required to resist wind and seismic lateral loads."
+        ),
+        keywords=["API620", "large", "diameter", "tank", "membrane", "weld", "efficiency", "ring"],
+        category="pressure_vessel",
+    ),
+    StandardChunk(
+        standard="API 620",
+        clause="6.3",
+        title="Material at low temperature — API 620",
+        text=(
+            "For design temperatures below -29°C, API 620 requires impact-tested material. "
+            "9% Nickel steel (A553 Type I) is acceptable for cryogenic service to -196°C (LNG). "
+            "Austenitic stainless steels (304L, 316L) are used for temperatures down to -254°C. "
+            "All materials in cryogenic service must demonstrate adequate Charpy CVN impact "
+            "energy at the design metal temperature (DMT)."
+        ),
+        keywords=["cryogenic", "LNG", "low-temperature", "API620", "9Ni", "304L", "impact", "Charpy"],
+        category="pressure_vessel",
+    ),
+    StandardChunk(
+        standard="API 620",
+        clause="7.1",
+        title="Pneumatic test requirements",
+        text=(
+            "API 620 tanks may be pneumatically tested instead of hydrostatically when the "
+            "foundation cannot support water weight, or when water contamination is unacceptable. "
+            "Pneumatic test pressure = 1.1 × design pressure. "
+            "All personnel shall be cleared from the area during pressurisation. "
+            "Acoustic emission monitoring is recommended during pneumatic testing."
+        ),
+        keywords=["pneumatic", "test", "API620", "pressure", "acoustic", "emission", "safety"],
+        category="inspection",
+    ),
+    StandardChunk(
+        standard="API 620",
+        clause="Appendix Q",
+        title="LNG and cryogenic storage — API 620 App Q",
+        text=(
+            "Appendix Q of API 620 provides additional requirements for storage of liquefied "
+            "natural gas (LNG) and other cryogenic fluids. Full-containment tanks have a primary "
+            "9% Ni inner tank and a prestressed concrete outer tank. "
+            "Insulation systems (perlite, foam glass, expanded perlite) are required between tanks. "
+            "Annular space overpressure devices and leak detection are mandatory."
+        ),
+        keywords=["LNG", "cryogenic", "API620", "AppendixQ", "9Ni", "concrete", "insulation", "LNG-tank"],
+        category="pressure_vessel",
+    ),
+
+    # ------------------------------------------------------------------
+    # ASME B31.1 Power Piping  (8 chunks)
+    # ------------------------------------------------------------------
+    StandardChunk(
+        standard="ASME B31.1",
+        clause="104.1.2",
+        title="Pipe wall thickness formula — Power Piping",
+        text=(
+            "The required thickness per ASME B31.1 is: t = PD / (2(SE + PY)), "
+            "where P is design pressure (MPa), D is outside diameter (mm), S is allowable stress "
+            "(MPa), E is weld joint factor, and Y is a temperature coefficient (0.4 for ferritic "
+            "below 900°F; 0.5 for austenitic; 0.7 for austenitic above 900°F). "
+            "Minimum thickness including mill tolerance (12.5% for pipe) and corrosion allowance."
+        ),
+        keywords=["B31.1", "thickness", "power", "piping", "wall", "pressure", "formula"],
+        formula="t = PD / (2(SE + PY))",
+        category="piping",
+    ),
+    StandardChunk(
+        standard="ASME B31.1",
+        clause="102.3.2",
+        title="Allowable stress basis — time-dependent vs independent",
+        text=(
+            "B31.1 allowable stresses at elevated temperature are the lesser of: "
+            "(a) 1/3 of tensile strength at temperature, (b) 2/3 of yield strength at temperature, "
+            "(c) stress to produce 1% creep in 100,000 hours, (d) 80% of the stress causing "
+            "rupture in 100,000 hours. Above the creep regime, design is time-independent. "
+            "Stress values are from ASME Section II Part D Tables 1A/1B."
+        ),
+        keywords=["allowable", "stress", "B31.1", "creep", "rupture", "temperature", "elevated", "time-dependent"],
+        category="piping",
+    ),
+    StandardChunk(
+        standard="ASME B31.1",
+        clause="119",
+        title="Flexibility and stress intensification — B31.1",
+        text=(
+            "Piping systems shall be designed with sufficient flexibility to prevent excessive "
+            "thermal expansion stresses. The allowable expansion stress range SE = f(1.25Sc + 0.25Sh), "
+            "where Sc and Sh are cold and hot allowable stresses, and f is a cyclic stress range "
+            "reduction factor (f=1.0 for N≤7000 cycles). "
+            "Flexibility analysis shall consider all operating modes including start-up, shutdown, "
+            "and upset conditions."
+        ),
+        keywords=["flexibility", "thermal", "expansion", "stress", "B31.1", "SIF", "cyclic"],
+        category="piping",
+    ),
+    StandardChunk(
+        standard="ASME B31.1",
+        clause="104.3",
+        title="Branch connection rules — B31.1",
+        text=(
+            "Branch connections in B31.1 power piping shall be reinforced so that the total "
+            "cross-sectional area available for reinforcement equals or exceeds the area of "
+            "the opening. Reinforcement may come from excess wall thickness in the header, "
+            "branch wall, or a reinforcing pad. Integrally reinforced fittings (weldolets, "
+            "sockolets) are acceptable when their ratings meet or exceed the run pipe rating."
+        ),
+        keywords=["branch", "connection", "reinforcement", "weldolet", "B31.1", "area", "fitting"],
+        category="piping",
+    ),
+    StandardChunk(
+        standard="ASME B31.1",
+        clause="120",
+        title="Support spacing for power piping",
+        text=(
+            "Maximum support spacing for B31.1 piping is given in Table 121.5 and depends on "
+            "pipe size, schedule, and fluid weight. For 50 mm NPS pipe at ambient temperature, "
+            "span ~4 m; for 200 mm NPS, span ~8 m. Elevated-temperature piping may require "
+            "reduced spans due to creep. Hanger design loads shall include deadweight, thermal "
+            "expansion forces, and dynamic loads from steam hammer or PSV discharge."
+        ),
+        keywords=["support", "spacing", "hanger", "span", "B31.1", "deadweight", "steam"],
+        category="piping",
+    ),
+    StandardChunk(
+        standard="ASME B31.1",
+        clause="119.8",
+        title="Expansion loop sizing",
+        text=(
+            "Expansion loops absorb thermal growth: L = sqrt(3·D·delta / (2·S_allow)), "
+            "where delta is thermal expansion (mm), D is pipe OD (mm), and S_allow is allowable "
+            "displacement stress range (MPa). U-bends and expansion joints are alternatives. "
+            "Guided pipe anchors and intermediate supports must be sized for loop reaction forces "
+            "transmitted to nozzles and equipment."
+        ),
+        keywords=["expansion", "loop", "thermal", "U-bend", "B31.1", "anchor", "displacement"],
+        formula="L = sqrt(3*D*delta / (2*S_allow))",
+        category="piping",
+    ),
+    StandardChunk(
+        standard="ASME B31.1",
+        clause="132",
+        title="PWHT requirements for power piping P-numbers",
+        text=(
+            "B31.1 requires PWHT for P-1 carbon steel pipe when wall thickness exceeds 19 mm "
+            "(3/4 in), or when Cr content > 0.5% (P-4, P-5, P-9, P-91). PWHT temperature "
+            "and hold time per ASME Section IX and B31.1 Table 132: P-1 at 595–650°C; "
+            "P-4/P-5 at 675–760°C; P-91 at 730–760°C. Heating and cooling rates ≤220°C/h above 425°C."
+        ),
+        keywords=["PWHT", "B31.1", "P-number", "heat-treatment", "temperature", "hold", "Cr-Mo"],
+        category="welding",
+    ),
+    StandardChunk(
+        standard="ASME B31.1",
+        clause="137.4",
+        title="Hydrostatic test pressure for power piping",
+        text=(
+            "B31.1 hydrostatic test pressure = 1.5 × design pressure, adjusted to stress level. "
+            "The test pressure at any point in the system shall not produce a hoop stress exceeding "
+            "90% of yield strength. Test medium is water unless there is risk of freezing or "
+            "contamination (then a pneumatic test at 1.2 × design pressure may be used). "
+            "System shall hold test pressure for minimum 10 minutes."
+        ),
+        keywords=["hydrostatic", "test", "pressure", "B31.1", "1.5x", "yield", "pneumatic"],
+        category="inspection",
+    ),
+
+    # ------------------------------------------------------------------
+    # EN 13480 Metallic Industrial Piping  (5 chunks)
+    # ------------------------------------------------------------------
+    StandardChunk(
+        standard="EN 13480",
+        clause="6.1",
+        title="Wall thickness formula — EN 13480",
+        text=(
+            "EN 13480-3 wall thickness: e = p·d_o / (2·f·z + p), where p is design pressure (MPa), "
+            "d_o is outside diameter (mm), f is nominal design stress (MPa), z is weld joint factor "
+            "(0.85 or 1.0). An allowance c1 (mill tolerance, typically 12.5% or 0.3 mm) plus "
+            "c2 (corrosion) are added: e_req = e + c1 + c2. Similar to ASME B31.3 but European."
+        ),
+        keywords=["EN13480", "wall", "thickness", "piping", "European", "design", "stress", "formula"],
+        formula="e = p*d_o / (2*f*z + p)",
+        category="piping",
+    ),
+    StandardChunk(
+        standard="EN 13480",
+        clause="4",
+        title="Material categories — EN 13480",
+        text=(
+            "EN 13480 defines material categories based on operating temperature and fluid hazard. "
+            "Materials are grouped as Group 1 (non-hazardous fluids) and Group 2 (hazardous: flammable, "
+            "toxic or corrosive). Design stresses from EN 13480-2 material standards. "
+            "European material equivalents: P265GH ≈ SA-516-60; P295GH ≈ SA-516-65; X10CrMoVNb9-1 ≈ P91."
+        ),
+        keywords=["EN13480", "material", "category", "group", "hazardous", "P265GH", "P295GH"],
+        category="piping",
+    ),
+    StandardChunk(
+        standard="EN 13480",
+        clause="6.2",
+        title="Weld joint factors — EN 13480",
+        text=(
+            "EN 13480 weld joint factor z = 1.0 for full volumetric examination (100% RT or UT), "
+            "z = 0.85 for spot examination (≥10% RT or UT of all joints), z = 0.7 for visual "
+            "examination only. Joint factor applies only to longitudinal and spiral welds. "
+            "Girth welds (circumferential) in fatigue service require additional analysis per EN 13445."
+        ),
+        keywords=["weld", "joint", "factor", "EN13480", "RT", "UT", "examination", "volumetric"],
+        category="welding",
+    ),
+    StandardChunk(
+        standard="EN 13480",
+        clause="12",
+        title="Examination groups — EN 13480",
+        text=(
+            "EN 13480 classifies piping into Examination Groups 1–4 based on fluid group, "
+            "temperature and DN×pressure product. Group 1 requires full volumetric NDE; "
+            "Group 4 requires visual only. Examination extent directly determines allowable "
+            "weld joint factor z. Pressure testing is required for all groups; test pressure = "
+            "1.25 × PS × (f_test/f_design) per EN 13480-5."
+        ),
+        keywords=["examination", "group", "EN13480", "NDE", "volumetric", "visual", "piping"],
+        category="inspection",
+    ),
+    StandardChunk(
+        standard="EN 13480",
+        clause="14",
+        title="Pressure testing — EN 13480",
+        text=(
+            "EN 13480-5 pressure testing: hydrostatic test pressure = 1.25 × PS × (f_test/f_design), "
+            "but not less than PS + 1 bar (0.1 MPa). Pneumatic testing at 1.1 × PS is permitted "
+            "when hydrostatic testing is impractical. Leak testing at PS using soap solution or "
+            "tracer gas is acceptable for small bore piping in Group 2 fluid service."
+        ),
+        keywords=["pressure", "testing", "EN13480", "hydrostatic", "pneumatic", "1.25x", "leak"],
+        category="inspection",
+    ),
+
+    # ------------------------------------------------------------------
+    # ISO 9606 Welder Qualification  (4 chunks)
+    # ------------------------------------------------------------------
+    StandardChunk(
+        standard="ISO 9606",
+        clause="1",
+        title="Essential variables for welder qualification",
+        text=(
+            "ISO 9606-1 (steel) defines essential variables for welder qualification: welding process, "
+            "joint type (butt or fillet), material group (1–11), filler metal type and class, "
+            "shielding gas, weld position, throat or leg size range. Changing an essential variable "
+            "outside the qualified range requires re-qualification. Non-essential variables do not "
+            "require a new test but should be documented in the WPS."
+        ),
+        keywords=["ISO9606", "welder", "qualification", "essential", "variables", "process", "position"],
+        category="welding",
+    ),
+    StandardChunk(
+        standard="ISO 9606",
+        clause="6",
+        title="Test piece dimensions — ISO 9606",
+        text=(
+            "ISO 9606 butt weld test pieces for pipe: minimum 150 mm long, pipe OD ≥ 25 mm for "
+            "qualification up to 73 mm OD; pipe OD ≥ 73 mm for larger diameter qualification. "
+            "Plate butt weld test pieces: min 300 × 150 mm each side of weld. "
+            "Fillet weld test piece: minimum 150 mm long T-joint. "
+            "Test pieces shall be welded without interruption on representative material."
+        ),
+        keywords=["ISO9606", "test", "piece", "pipe", "plate", "dimensions", "butt", "fillet"],
+        category="welding",
+    ),
+    StandardChunk(
+        standard="ISO 9606",
+        clause="7",
+        title="Examination and testing — ISO 9606",
+        text=(
+            "ISO 9606 testing includes: visual examination (entire weld), radiographic (RT) or "
+            "ultrasonic (UT) examination, and bend tests (face and root bends) or macro examination. "
+            "Acceptance criteria per ISO 5817 Level B for butt welds. "
+            "A supervising examiner or examination body shall witness and certify the test. "
+            "Re-test is permitted once without additional training; further failures require training."
+        ),
+        keywords=["ISO9606", "examination", "RT", "bend", "test", "visual", "acceptance", "macro"],
+        category="welding",
+    ),
+    StandardChunk(
+        standard="ISO 9606",
+        clause="9",
+        title="Range of qualification — ISO 9606",
+        text=(
+            "A welder qualified on pipe butt welds is also qualified for plate butt welds. "
+            "Pipe OD qualification: tested on ≥25 mm OD qualifies 25 mm to 2× test OD; "
+            "tested on ≥73 mm OD qualifies unlimited diameter. "
+            "Material group coverage: qualification in Group 1 (unalloyed/low-alloy steel) "
+            "does not cover Groups 5–11 (high-alloy, Ni, Cu, Al materials). "
+            "Qualification is valid for 2 years if continuity records are maintained."
+        ),
+        keywords=["ISO9606", "qualification", "range", "diameter", "material", "group", "validity"],
+        category="welding",
+    ),
+
+    # ------------------------------------------------------------------
+    # NACE TM0284 HIC Testing  (4 chunks)
+    # ------------------------------------------------------------------
+    StandardChunk(
+        standard="NACE TM0284",
+        clause="5",
+        title="HIC test solution preparation",
+        text=(
+            "NACE TM0284 hydrogen-induced cracking (HIC) test uses two standard solutions: "
+            "Solution A (5% NaCl + 0.5% acetic acid saturated with H2S at 25°C, pH 2.7–3.3) "
+            "for sour crude simulation; Solution B (synthetic seawater saturated with H2S, "
+            "pH 4.8–5.4) for offshore applications. Test duration: 96 hours at 25±3°C. "
+            "H2S bubbling must produce an overpressure sufficient to maintain saturation."
+        ),
+        keywords=["HIC", "NACE", "TM0284", "H2S", "solution", "test", "sour", "pH"],
+        category="corrosion",
+    ),
+    StandardChunk(
+        standard="NACE TM0284",
+        clause="7",
+        title="CLR — Crack Length Ratio acceptance criterion",
+        text=(
+            "CLR (Crack Length Ratio) = (sum of individual crack lengths) / (length of cross-section "
+            "examined) × 100%. NACE TM0284 maximum acceptable CLR is typically ≤15% per material "
+            "procurement specifications (e.g., NACE MR0175 / ISO 15156). "
+            "Three cross-sections per coupon are examined; the average of all sections is reported. "
+            "CLR > 15% indicates susceptibility to hydrogen-induced step-wise cracking."
+        ),
+        keywords=["CLR", "crack", "length", "ratio", "HIC", "NACE", "TM0284", "acceptance", "15%"],
+        category="corrosion",
+    ),
+    StandardChunk(
+        standard="NACE TM0284",
+        clause="7",
+        title="CTR — Crack Thickness Ratio",
+        text=(
+            "CTR (Crack Thickness Ratio) = (sum of crack height measurements) / (thickness of "
+            "cross-section) × 100%. Maximum acceptable CTR = 5% for sour service compliance. "
+            "CTR measures the through-thickness extent of cracking, indicating the risk of "
+            "blistering and through-wall crack propagation in pipeline steel."
+        ),
+        keywords=["CTR", "crack", "thickness", "ratio", "HIC", "NACE", "TM0284", "5%", "blister"],
+        category="corrosion",
+    ),
+    StandardChunk(
+        standard="NACE TM0284",
+        clause="7",
+        title="CSR — Crack Sensitivity Ratio",
+        text=(
+            "CSR (Crack Sensitivity Ratio) = (sum of crack areas on cross-section) / "
+            "(total cross-section area) × 100%. Maximum acceptable CSR = 2%. "
+            "CSR is the most comprehensive HIC metric as it accounts for both length and "
+            "thickness of all cracks. NACE MR0175 / ISO 15156 requires reporting all three "
+            "metrics: CLR, CTR and CSR for qualification of sour service steels."
+        ),
+        keywords=["CSR", "crack", "sensitivity", "ratio", "HIC", "NACE", "TM0284", "2%", "sour"],
+        category="corrosion",
+    ),
+
+    # ------------------------------------------------------------------
+    # NACE TM0177 SSC Testing  (4 chunks)
+    # ------------------------------------------------------------------
+    StandardChunk(
+        standard="NACE TM0177",
+        clause="4",
+        title="SSC test methods A B C D",
+        text=(
+            "NACE TM0177 defines four methods for sulfide stress cracking (SSC) testing: "
+            "Method A: constant-load tensile test (standard round bar in NACE Solution A); "
+            "Method B: bent beam test (three or four-point bending); "
+            "Method C: C-ring test (tubular specimens under controlled strain); "
+            "Method D: double cantilever beam (DCB) fracture mechanics, yields KISSC threshold."
+        ),
+        keywords=["SSC", "NACE", "TM0177", "methods", "tensile", "bent-beam", "C-ring", "DCB", "KISSC"],
+        category="corrosion",
+    ),
+    StandardChunk(
+        standard="NACE TM0177",
+        clause="4.2",
+        title="Method A acceptance criteria — SSC",
+        text=(
+            "Method A acceptance: specimens loaded to 80% of actual yield strength (AYS) or "
+            "720 MPa minimum (for NACE MR0175 compliant materials, whichever is lower) in "
+            "NACE Solution A (5% NaCl + 0.5% HAc, H2S-saturated, pH 2.7–3.3, 24°C). "
+            "Test duration: 720 hours. Pass: no cracking, necking, or failure. "
+            "HRC ≤22 is the maximum hardness criterion for sour-service carbon/low-alloy steels."
+        ),
+        keywords=["SSC", "NACE", "TM0177", "acceptance", "720h", "yield", "HRC22", "sour"],
+        category="corrosion",
+    ),
+    StandardChunk(
+        standard="NACE TM0177",
+        clause="5",
+        title="Stress levels for SSC testing",
+        text=(
+            "Standard stress levels for NACE TM0177 are 80% of minimum specified yield strength "
+            "(SMYS) or 80% of AYS. For higher-strength steels (>690 MPa SMYS), the test stress "
+            "may be reduced to avoid gross plastic deformation of the specimen. "
+            "KISSC from Method D provides a threshold stress intensity factor (MPa√m); typical "
+            "acceptance KISSC ≥ 36 MPa√m for SSC-resistant pipeline material."
+        ),
+        keywords=["SSC", "NACE", "stress", "SMYS", "KISSC", "TM0177", "threshold", "pipeline"],
+        category="corrosion",
+    ),
+    StandardChunk(
+        standard="NACE TM0177",
+        clause="3",
+        title="Environmental conditions for SSC testing",
+        text=(
+            "NACE TM0177 Solution A: 5% NaCl + 0.5% acetic acid, H2S-saturated at atmospheric "
+            "pressure, pH 2.7–3.3, temperature 24±3°C. Solution B (seawater): per ASTM D1141. "
+            "H2S gas purity: ≥99% with verified concentration. "
+            "Dissolved oxygen must be <10 ppb before introducing H2S (deaerate with N2). "
+            "Test vessel made of glass or H2S-resistant polymer; metallic fittings of 316L SS."
+        ),
+        keywords=["SSC", "NACE", "TM0177", "environment", "H2S", "pH", "temperature", "deaerate"],
+        category="corrosion",
+    ),
+
+    # ------------------------------------------------------------------
+    # API 510 Pressure Vessel Inspection  (6 chunks)
+    # ------------------------------------------------------------------
+    StandardChunk(
+        standard="API 510",
+        clause="6.4",
+        title="Inspection intervals — API 510",
+        text=(
+            "API 510 specifies maximum inspection intervals: external inspection every 5 years "
+            "(or corrosion rate basis); internal inspection at half the remaining life but not "
+            "exceeding 10 years for pressure vessels in general service. "
+            "On-stream inspection (using UT, WFMT) may substitute for internal inspection if "
+            "approved by the inspector. Intervals may be extended by risk-based inspection (RBI) "
+            "analysis per API 580/581."
+        ),
+        keywords=["API510", "inspection", "interval", "internal", "external", "5-year", "10-year", "RBI"],
+        category="inspection",
+    ),
+    StandardChunk(
+        standard="API 510",
+        clause="7.1",
+        title="Remaining life calculation — API 510",
+        text=(
+            "Remaining life (RL) = (actual thickness - retirement thickness) / corrosion rate. "
+            "Long-term corrosion rate = (initial thickness - current thickness) / service years. "
+            "Short-term corrosion rate = (previous thickness - current thickness) / interval years. "
+            "The more conservative (higher) rate is used for remaining life calculation. "
+            "Retirement thickness = MAWP-required thickness + CA for future service."
+        ),
+        keywords=["remaining", "life", "corrosion", "rate", "API510", "thickness", "retirement", "MAWP"],
+        formula="RL = (t_actual - t_retire) / CR",
+        category="inspection",
+    ),
+    StandardChunk(
+        standard="API 510",
+        clause="6.4.2",
+        title="Half-life rule for inspection scheduling",
+        text=(
+            "The half-life rule per API 510: the next internal inspection shall occur before "
+            "the remaining life is reduced by half, but the interval shall not exceed 10 years. "
+            "If remaining life > 20 years, a fixed 10-year interval applies. "
+            "If remaining life < 4 years, inspection frequency must increase. "
+            "This rule ensures that at each inspection the vessel still has at least half its "
+            "remaining life before the retirement thickness is reached."
+        ),
+        keywords=["half-life", "API510", "inspection", "interval", "remaining", "life", "10-year"],
+        category="inspection",
+    ),
+    StandardChunk(
+        standard="API 510",
+        clause="7.3",
+        title="Corrosion rate determination — API 510",
+        text=(
+            "Corrosion rate (CR) is determined from ultrasonic thickness measurements at designated "
+            "corrosion monitoring locations (CMLs). Minimum two data points separated by a known "
+            "time interval are required. UT accuracy: ±0.1 mm. "
+            "Point thickness measurements may be supplemented by scanning UT or guided-wave UT "
+            "for coverage of large areas. Statistical methods (B-scan or C-scan) are used when "
+            "corrosion is non-uniform."
+        ),
+        keywords=["corrosion", "rate", "UT", "CML", "thickness", "API510", "measurement", "guided-wave"],
+        category="inspection",
+    ),
+    StandardChunk(
+        standard="API 510",
+        clause="8",
+        title="Fitness for service reference — API 510 and API 579",
+        text=(
+            "When inspection reveals damage (thinning, cracking, pitting, blisters), fitness-for-service "
+            "assessment per API 579-1/ASME FFS-1 determines whether the vessel can continue in service. "
+            "Level 1 assessment uses conservative screening rules. Level 2 uses detailed equations. "
+            "Level 3 requires finite element analysis or fracture mechanics. "
+            "FFS acceptance does not eliminate the need for corrective action or increased surveillance."
+        ),
+        keywords=["FFS", "fitness", "service", "API510", "API579", "assessment", "Level1", "Level2", "Level3"],
+        category="fitness_for_service",
+    ),
+    StandardChunk(
+        standard="API 510",
+        clause="6.6",
+        title="Out-of-service inspection criteria",
+        text=(
+            "All vessels removed from service shall receive an internal inspection within 30 days "
+            "unless deferred by the authorised inspector. Cold-wall vessels (refrigerated service) "
+            "inspected externally for ice, frost, and condensation patterns indicating insulation "
+            "failure. High-pressure equipment (>10 MPa) requires formal internal inspection before "
+            "return to service after any unplanned shutdown."
+        ),
+        keywords=["API510", "out-of-service", "inspection", "internal", "cold-wall", "high-pressure", "shutdown"],
+        category="inspection",
+    ),
+
+    # ------------------------------------------------------------------
+    # API 570 Piping Inspection  (6 chunks)
+    # ------------------------------------------------------------------
+    StandardChunk(
+        standard="API 570",
+        clause="6.3",
+        title="Inspection classes and intervals — API 570",
+        text=(
+            "API 570 classifies piping circuits into Classes 1, 2, and 3 based on fluid hazard: "
+            "Class 1 (highly toxic, hydrogen, flammable > 260°C flash): max 5-year interval. "
+            "Class 2 (flammable, Class 1 steam): max 10-year interval. "
+            "Class 3 (non-flammable, non-toxic, utilities): max 10-year interval. "
+            "External visual inspection annually for Classes 1 and 2; 5 years for Class 3."
+        ),
+        keywords=["API570", "piping", "inspection", "class", "interval", "hazard", "5-year", "10-year"],
+        category="inspection",
+    ),
+    StandardChunk(
+        standard="API 570",
+        clause="7.1",
+        title="Thickness measurement locations — API 570",
+        text=(
+            "Corrosion monitoring locations (CMLs) in API 570 piping shall be selected at: "
+            "elbows and bends (high erosion/corrosion zones), tees, reducers, inlet piping "
+            "to process equipment, and any point where inspection history shows higher than "
+            "average corrosion rates. Minimum two CMLs per piping circuit. "
+            "Deadlegs and injection points require dedicated CMLs."
+        ),
+        keywords=["CML", "thickness", "measurement", "API570", "elbow", "tee", "injection", "deadleg"],
+        category="inspection",
+    ),
+    StandardChunk(
+        standard="API 570",
+        clause="7.4",
+        title="Short-term vs long-term corrosion rate",
+        text=(
+            "Short-term corrosion rate (STCR) uses the two most recent thickness measurements; "
+            "long-term corrosion rate (LTCR) uses the initial and current readings. "
+            "The rate that gives the shorter remaining life governs inspection planning. "
+            "A significant change in CR (>25%) shall trigger investigation of process changes, "
+            "inhibitor programme effectiveness, or erosion."
+        ),
+        keywords=["corrosion", "rate", "API570", "short-term", "long-term", "STCR", "LTCR", "remaining-life"],
+        category="inspection",
+    ),
+    StandardChunk(
+        standard="API 570",
+        clause="7.5",
+        title="Retirement thickness calculation",
+        text=(
+            "Retirement thickness for piping: t_retire = PD / (2SEW + 2PY) from ASME B31.3/B31.1. "
+            "Where t_actual ≤ t_retire, the piping shall be retired, repaired, or re-rated. "
+            "Remaining life = (t_actual - t_retire) / CR. "
+            "Minimum measurable thickness by contact UT: typically 1.5 mm for carbon steel pipe."
+        ),
+        keywords=["retirement", "thickness", "API570", "MAWP", "rerate", "repair", "piping"],
+        formula="t_retire = PD / (2SEW + 2PY)",
+        category="inspection",
+    ),
+    StandardChunk(
+        standard="API 570",
+        clause="7.8",
+        title="Injection point inspection requirements",
+        text=(
+            "Injection points in API 570 are classified as high-corrosion risk due to mixing "
+            "turbulence and concentration gradients. A 'injection point circuit' extends 12 pipe "
+            "diameters upstream and 3 to 12 diameters downstream of the injection quill. "
+            "Initial thickness survey at all CMLs within 3 months of commissioning. "
+            "Re-inspection within 1,000 hours if corrosion rate exceeds 0.5 mm/yr at injection point."
+        ),
+        keywords=["injection", "point", "API570", "corrosion", "turbulence", "CML", "upstream", "downstream"],
+        category="inspection",
+    ),
+    StandardChunk(
+        standard="API 570",
+        clause="7.9",
+        title="Dead-leg inspection requirements",
+        text=(
+            "Dead-legs (stagnant piping sections) in API 570 are prone to settling of corrosives, "
+            "solids accumulation, and microbiologically-influenced corrosion (MIC). "
+            "Dead-legs shall have dedicated CMLs at the lowest point. "
+            "Maximum inspection interval for Class 1 dead-legs is 3 years. "
+            "Elimination or periodic flushing of dead-legs is the preferred corrosion mitigation."
+        ),
+        keywords=["dead-leg", "stagnant", "API570", "MIC", "inspection", "CML", "corrosion", "flushing"],
+        category="inspection",
+    ),
+
+    # ------------------------------------------------------------------
+    # DNV-RP-F101 Pipeline Defect Assessment  (5 chunks)
+    # ------------------------------------------------------------------
+    StandardChunk(
+        standard="DNV-RP-F101",
+        clause="4",
+        title="Corrosion defect assessment method",
+        text=(
+            "DNV-RP-F101 provides a reliability-based method for assessing corroded pipeline pressure "
+            "containment. The failure pressure of a corroded pipeline is: "
+            "P_f = (2·t·SMTS / (D-t)) × (1 - d/t) / (1 - d/(t·Q)), "
+            "where d is defect depth, t is wall thickness, D is outside diameter, SMTS is specified "
+            "minimum tensile strength, and Q is a length correction factor."
+        ),
+        keywords=["DNV", "F101", "pipeline", "corrosion", "defect", "assessment", "failure", "pressure"],
+        formula="P_f = (2t*SMTS/(D-t)) * (1-d/t) / (1-d/(t*Q))",
+        category="fitness_for_service",
+    ),
+    StandardChunk(
+        standard="DNV-RP-F101",
+        clause="4.2",
+        title="Pressure containment criterion",
+        text=(
+            "The corroded pipeline is acceptable if the predicted failure pressure P_f exceeds "
+            "γ_m × MAOP, where MAOP is maximum allowable operating pressure and γ_m is a safety "
+            "factor. For safety class Normal (offshore), γ_m = 1.39 (90th percentile corrosion "
+            "depth); for High safety class, γ_m = 1.61. "
+            "Single defects and interacting defects (colonies) are assessed separately."
+        ),
+        keywords=["DNV", "F101", "MAOP", "safety", "factor", "pressure", "containment", "offshore"],
+        category="fitness_for_service",
+    ),
+    StandardChunk(
+        standard="DNV-RP-F101",
+        clause="4.3",
+        title="d/t depth ratio limits",
+        text=(
+            "DNV-RP-F101 limits: corrosion depth d/t must be less than 0.85 (85% of wall thickness) "
+            "for assessment to be valid. Defects with d/t > 0.85 shall be treated as through-wall "
+            "and the pipeline must be repaired. Depth d is measured as maximum pit depth or "
+            "average depth depending on whether point or area method is used."
+        ),
+        keywords=["depth", "ratio", "d/t", "DNV", "F101", "85%", "wall", "thickness", "pit"],
+        category="fitness_for_service",
+    ),
+    StandardChunk(
+        standard="DNV-RP-F101",
+        clause="4.4",
+        title="Length correction factor Q",
+        text=(
+            "The length correction factor Q = sqrt(1 + 0.31 (L²/(D·t))), where L is the axial "
+            "length of the corrosion defect, D is the pipe outside diameter, t is wall thickness. "
+            "Q accounts for the biaxial stress state in the corroded region. For short defects "
+            "(L²/(D·t) < 0.8), Q approaches 1.0 (circumferential fracture controls). "
+            "For long defects, Q increases reducing the failure pressure significantly."
+        ),
+        keywords=["length", "correction", "factor", "Q", "DNV", "F101", "defect", "axial"],
+        formula="Q = sqrt(1 + 0.31*(L^2/(D*t)))",
+        category="fitness_for_service",
+    ),
+    StandardChunk(
+        standard="DNV-RP-F101",
+        clause="2",
+        title="Safety factor selection — DNV-RP-F101",
+        text=(
+            "Safety factors in DNV-RP-F101 depend on safety class and measurement method. "
+            "Safety class Low (minor consequence): γ_m = 1.08; Normal: γ_m = 1.39; High: γ_m = 1.61. "
+            "If ILI (in-line inspection) depth measurement error < 10% wall thickness (80th percentile), "
+            "the lower bound safety factor applies. Manual measurement (pit gauge) uses the 90th "
+            "percentile depth for defect sizing."
+        ),
+        keywords=["safety", "factor", "DNV", "F101", "ILI", "inspection", "measurement", "error"],
+        category="fitness_for_service",
+    ),
+
+    # ------------------------------------------------------------------
+    # ASME Section IX Welding — expanded  (8 chunks)
+    # ------------------------------------------------------------------
+    StandardChunk(
+        standard="ASME IX",
+        clause="QW-253",
+        title="Essential variables for SMAW",
+        text=(
+            "Essential variables for SMAW (shielded metal arc welding) procedure qualification "
+            "per ASME IX QW-253: change in P-number, increase in carbon content, change in "
+            "filler metal F-number, change in A-number (weld metal composition), change in "
+            "electrode diameter by more than 1/8 in, change in position, preheat decrease > 55°C, "
+            "addition of PWHT, change in impact test temperature, change in joint design."
+        ),
+        keywords=["SMAW", "ASME", "Section IX", "essential", "variables", "WPS", "P-number", "F-number"],
+        category="welding",
+    ),
+    StandardChunk(
+        standard="ASME IX",
+        clause="QW-256",
+        title="Essential variables for GTAW",
+        text=(
+            "Essential variables for GTAW (TIG welding) procedure qualification per QW-256: "
+            "change in P-number or S-number, change in F-number filler, change from single to "
+            "multiple pass per side, change in shielding gas type or mixture, change in position, "
+            "deletion of backing gas, change in current type (AC/DC) or polarity, "
+            "addition of filler metal when none was used (or vice versa)."
+        ),
+        keywords=["GTAW", "TIG", "ASME", "Section IX", "essential", "variables", "shielding", "gas"],
+        category="welding",
+    ),
+    StandardChunk(
+        standard="ASME IX",
+        clause="QW-288",
+        title="Essential variables for FCAW",
+        text=(
+            "Essential variables for FCAW (flux-cored arc welding) per QW-288: change in P-number, "
+            "change in F-number of filler, change in shielding gas composition or flow rate by "
+            "more than 10%, change from external gas shielding to self-shielding (or vice versa), "
+            "change in position, change in current type, change in electrode diameter. "
+            "FCAW-G (gas-shielded) and FCAW-S (self-shielded) are separate processes."
+        ),
+        keywords=["FCAW", "flux-cored", "ASME", "Section IX", "essential", "variables", "gas", "shielding"],
+        category="welding",
+    ),
+    StandardChunk(
+        standard="ASME IX",
+        clause="QW-200.2",
+        title="WPS qualification test requirements",
+        text=(
+            "A Welding Procedure Specification (WPS) is supported by a Procedure Qualification "
+            "Record (PQR). The PQR documents actual welding conditions during a test weld and "
+            "results of mechanical tests. Required mechanical tests per ASME IX QW-150/160: "
+            "transverse tensile (failure load ≥ lesser of base metal or deposited weld metal UTS), "
+            "guided bend tests (face, root, side), impact tests when required by the construction code."
+        ),
+        keywords=["WPS", "PQR", "ASME", "Section IX", "qualification", "tensile", "bend", "impact"],
+        category="welding",
+    ),
+    StandardChunk(
+        standard="ASME IX",
+        clause="QW-200",
+        title="PQR documentation requirements",
+        text=(
+            "The PQR (Procedure Qualification Record) per ASME IX shall include: actual values "
+            "of all essential variables, welding parameters recorded during the test (current, "
+            "voltage, travel speed, interpass temperature), identification of test coupons, "
+            "results of mechanical tests signed by the examiner. "
+            "PQRs may be used to support multiple WPSs if all essential variable ranges are covered."
+        ),
+        keywords=["PQR", "ASME", "Section IX", "documentation", "essential", "variables", "coupon", "test"],
+        category="welding",
+    ),
+    StandardChunk(
+        standard="ASME IX",
+        clause="QW-300",
+        title="Welder performance qualification",
+        text=(
+            "Welder performance qualification (WPQ) per ASME IX QW-300 demonstrates a welder's "
+            "ability to make sound welds. The welder must pass mechanical tests (bend tests) or "
+            "volumetric NDE (RT or UT) on a test coupon. Continuity: if a welder has not "
+            "performed the qualified process for > 6 months, requalification is required. "
+            "WPQ is specific to the process, position, and thickness range."
+        ),
+        keywords=["welder", "performance", "qualification", "WPQ", "ASME", "Section IX", "continuity", "requalification"],
+        category="welding",
+    ),
+    StandardChunk(
+        standard="ASME IX",
+        clause="QW-420",
+        title="P-number groupings — base metal",
+        text=(
+            "ASME IX assigns P-numbers to base metals for procedure qualification: "
+            "P-1 (carbon steel, Fe<0.35%C); P-3 (alloy steel, 0.5-2%Cr); "
+            "P-4 (alloy steel, 2-3%Cr: P22); P-5A (5Cr-0.5Mo: P5/P9); "
+            "P-8 (300-series austenitic SS); P-9A (2.25-9Ni low temp steel); "
+            "P-10 (duplex SS); P-41 through P-49 (aluminium alloys); "
+            "P-51 through P-53 (copper alloys). P-number qualification covers all "
+            "lower P-numbers in the same group."
+        ),
+        keywords=["P-number", "ASME", "Section IX", "base", "metal", "grouping", "carbon", "stainless"],
+        category="welding",
+    ),
+    StandardChunk(
+        standard="ASME IX",
+        clause="QW-432",
+        title="F-number filler metal groupings",
+        text=(
+            "F-numbers group filler metals by similar usability characteristics: "
+            "F-1 (cellulosic electrodes: E6010, E7010); F-2 (titania: E6012); "
+            "F-3 (lime iron powder: E6020); F-4 (low hydrogen: E7016, E7018); "
+            "F-5 (austenitic SS: E308, E316); F-6 (bare solid wire: ER70S-3/6); "
+            "F-21 through F-45 (Ni alloys: ENiCrFe-2, ERNiCrMo-3). "
+            "Qualification with higher F-number does not qualify lower F-numbers."
+        ),
+        keywords=["F-number", "filler", "metal", "ASME", "Section IX", "grouping", "electrode", "austenitic"],
+        category="welding",
+    ),
+
+    # ------------------------------------------------------------------
+    # AWS D1.1 Structural Welding  (5 chunks)
+    # ------------------------------------------------------------------
+    StandardChunk(
+        standard="AWS D1.1",
+        clause="4.1",
+        title="Prequalified WPS requirements — AWS D1.1",
+        text=(
+            "AWS D1.1 prequalified WPS status applies when all welding variables are within "
+            "the prequalified limits of Clause 4 (joint details, preheat, electrode, position). "
+            "Prequalified processes: SMAW, SAW, GMAW (except GMAW-S), FCAW. "
+            "A prequalified WPS does not require PQR testing but must be written and signed. "
+            "Non-prequalified joints or variables require qualification by test per AWS D1.1 Clause 6."
+        ),
+        keywords=["AWS", "D1.1", "prequalified", "WPS", "SMAW", "SAW", "GMAW", "FCAW", "structural"],
+        category="welding",
+    ),
+    StandardChunk(
+        standard="AWS D1.1",
+        clause="3",
+        title="Prequalified joint design details",
+        text=(
+            "AWS D1.1 Table 4.9 provides prequalified joint details: groove angle, root opening, "
+            "root face dimensions for butt and T-joints. Minimum root face for single-V groove: "
+            "0 to 3 mm. Groove angle: 60° for complete joint penetration (CJP) single V. "
+            "Effective throat for partial penetration (PJP) groove welds: depth of penetration "
+            "minus 3 mm for groove angles < 60°; at depth for angles ≥ 60°."
+        ),
+        keywords=["AWS", "D1.1", "joint", "design", "groove", "angle", "root", "throat", "prequalified"],
+        category="welding",
+    ),
+    StandardChunk(
+        standard="AWS D1.1",
+        clause="8",
+        title="Inspection requirements — VT, UT, RT (AWS D1.1)",
+        text=(
+            "AWS D1.1 inspection requirements: visual examination (VT) of all welds by CWI. "
+            "Radiographic testing (RT) or ultrasonic testing (UT) for CJP groove welds in tension "
+            "as specified by contract documents or engineer. UT is preferred for thick sections "
+            "(>38 mm) where RT sensitivity is reduced. Magnetic particle (MT) or liquid penetrant "
+            "(PT) for surface discontinuities on fillet welds."
+        ),
+        keywords=["AWS", "D1.1", "inspection", "VT", "UT", "RT", "CWI", "CJP", "fillet", "MT", "PT"],
+        category="inspection",
+    ),
+    StandardChunk(
+        standard="AWS D1.1",
+        clause="8.12",
+        title="Acceptance criteria for discontinuities",
+        text=(
+            "AWS D1.1 visual acceptance criteria: undercut ≤ 1 mm (2 mm for non-tension members), "
+            "porosity ≤ 10 mm cumulative in any 25 mm weld length, no cracks. "
+            "RT acceptance: porosity pore size ≤ T/3 (max 10 mm); slag ≤ 2/3T for individual "
+            "inclusions. UT acceptance per AWS D1.1 Table 8.2 based on discontinuity class and "
+            "amplitude relative to reference level."
+        ),
+        keywords=["AWS", "D1.1", "acceptance", "criteria", "undercut", "porosity", "crack", "UT", "RT"],
+        category="inspection",
+    ),
+    StandardChunk(
+        standard="AWS D1.1",
+        clause="4.7",
+        title="Engineer approval for unlisted base metals",
+        text=(
+            "Base metals not listed in AWS D1.1 Annex M may be used with written Engineer approval. "
+            "The Engineer shall review the weld mechanical properties, preheat requirements, and "
+            "compatibility with filler metal. The Engineer may require procedure qualification testing "
+            "per Clause 6. Carbon equivalent (CE = C + Mn/6 + (Cr+Mo+V)/5 + (Ni+Cu)/15) "
+            "is used to assess weld cracking risk; CE > 0.45 requires preheat."
+        ),
+        keywords=["AWS", "D1.1", "base", "metal", "unlisted", "engineer", "approval", "carbon", "equivalent", "preheat"],
+        formula="CE = C + Mn/6 + (Cr+Mo+V)/5 + (Ni+Cu)/15",
+        category="welding",
+    ),
+
+    # ------------------------------------------------------------------
+    # ASME B31.3 — additional clauses  (4 chunks)
+    # ------------------------------------------------------------------
+    StandardChunk(
+        standard="ASME B31.3",
+        clause="302.3.4",
+        title="Weld joint efficiency and quality factor",
+        text=(
+            "ASME B31.3 pipe weld quality factor W: furnace butt weld (ASTM A53 Grade A) W=0.60; "
+            "electric resistance weld W=0.85; double-welded butt weld W=1.0. "
+            "The joint quality factor E applies to seamed pipe; seamless pipe uses E=1.0. "
+            "Radiographic examination per Table 302.3.4 allows enhancement of quality factor: "
+            "spot RT raises W to 0.90; 100% RT to 1.0 for all weld types."
+        ),
+        keywords=["B31.3", "weld", "joint", "efficiency", "quality", "factor", "RT", "seamless"],
+        category="piping",
+    ),
+    StandardChunk(
+        standard="ASME B31.3",
+        clause="345",
+        title="Pressure test requirements — B31.3",
+        text=(
+            "B31.3 hydrostatic test: 1.5 × design pressure × (allowable stress at test temp / "
+            "allowable stress at design temp). Minimum hold time 10 minutes. "
+            "Pneumatic test (1.1 × P_design) when water damage would result or piping cannot "
+            "support water weight. Leak test at 0 gauge pressure using soap solution or "
+            "helium/tracer gas is alternative for Category D fluid service."
+        ),
+        keywords=["pressure", "test", "B31.3", "hydrostatic", "pneumatic", "leak", "1.5x", "Category-D"],
+        category="inspection",
+    ),
+    StandardChunk(
+        standard="ASME B31.3",
+        clause="304.2",
+        title="Branch connections and reinforcement — B31.3",
+        text=(
+            "ASME B31.3 branch connection reinforcement area = d1 × T_h (per unit arc length), "
+            "where d1 is the effective length of run pipe removed and T_h is the header minimum "
+            "thickness. Integrally-reinforced fittings (weldolets, sockolets, sweepolets) are "
+            "acceptable when rated ≥ run pipe. Stress intensification factors (SIFs) for branch "
+            "connections are used in flexibility analysis per Appendix D."
+        ),
+        keywords=["branch", "connection", "reinforcement", "B31.3", "weldolet", "SIF", "area", "replacement"],
+        category="piping",
+    ),
+    StandardChunk(
+        standard="ASME B31.3",
+        clause="A",
+        title="Category M fluid service — highly hazardous",
+        text=(
+            "Category M (B31.3 Appendix M) applies to fluids with potential for serious irreversible "
+            "harm to persons from a single exposure: HF acid, chlorine, hydrogen cyanide, phosgene. "
+            "Requirements: 100% radiographic or ultrasonic examination of all butt welds; "
+            "hydrostatic leak test of every joint; no threaded joints in sizes DN50+; "
+            "special inspection plans and material traceability."
+        ),
+        keywords=["Category-M", "B31.3", "hazardous", "HF", "chlorine", "100%RT", "leak", "test"],
+        category="piping",
+    ),
+
+    # ------------------------------------------------------------------
+    # API 580 / 581 — Risk-Based Inspection  (4 chunks)
+    # ------------------------------------------------------------------
+    StandardChunk(
+        standard="API 580",
+        clause="4",
+        title="RBI methodology overview",
+        text=(
+            "Risk-Based Inspection (RBI) per API 580 quantifies risk as the combination of "
+            "probability of failure (PoF) and consequence of failure (CoF): Risk = PoF × CoF. "
+            "PoF is determined from damage mechanisms, inspection effectiveness, and time. "
+            "CoF accounts for safety, environmental, and business consequences. "
+            "RBI results in inspection intervals tailored to each equipment item's actual risk."
+        ),
+        keywords=["RBI", "risk-based", "inspection", "API580", "probability", "consequence", "PoF", "CoF"],
+        category="inspection",
+    ),
+    StandardChunk(
+        standard="API 581",
+        clause="3",
+        title="Damage factor calculation — API 581",
+        text=(
+            "API 581 quantitative RBI calculates a damage factor (DF) for each active damage "
+            "mechanism (thinning, SCC, HIC/SOHIC, brittle fracture, mechanical fatigue). "
+            "Thinning DF = f(corrosion rate, inspection effectiveness, art factor). "
+            "SCC DF depends on susceptibility (high/medium/low) and inspection category. "
+            "Combined DF = product of individual DFs; PoF = DF × generic failure frequency."
+        ),
+        keywords=["API581", "damage", "factor", "thinning", "SCC", "HIC", "RBI", "PoF", "corrosion"],
+        category="inspection",
+    ),
+    StandardChunk(
+        standard="API 580",
+        clause="9",
+        title="Inspection planning from RBI results",
+        text=(
+            "API 580 inspection planning: high-risk equipment gets highest priority and most "
+            "effective inspection methods (AUT, phased array UT, RT). "
+            "Inspection effectiveness categories: A (highly effective, >90% POD), "
+            "B (usually effective, 70-90% POD), C (fairly effective, 50-70% POD), "
+            "D (poorly effective, <50% POD). "
+            "RBI re-assessment required after any inspection, process change, or design modification."
+        ),
+        keywords=["API580", "inspection", "planning", "POD", "effectiveness", "PAUT", "AUT", "priority"],
+        category="inspection",
+    ),
+    StandardChunk(
+        standard="API 581",
+        clause="5",
+        title="Consequence of failure — financial and safety",
+        text=(
+            "API 581 consequence analysis includes flammable/toxic fluid release modelling "
+            "(pool fire, jet fire, vapour cloud explosion, dispersion) using consequence areas. "
+            "Financial consequence = equipment damage cost + lost production + cleanup costs. "
+            "Risk target: risk matrix with risk = PoF × CoF plotted on 5×5 matrix. "
+            "Tolerable risk threshold typically set at company risk tolerance guidelines."
+        ),
+        keywords=["API581", "consequence", "failure", "fire", "explosion", "financial", "risk-matrix", "RBI"],
+        category="inspection",
+    ),
+]
+
+
+# ---------------------------------------------------------------------------
+# Part 3: TF-IDF Search Engine
+# ---------------------------------------------------------------------------
+
+class StandardsSearchEngine:
+    """TF-IDF based search engine over the STANDARDS_KB."""
+
+    def __init__(self, chunks: list[StandardChunk]):
+        self.chunks = chunks
+        self._index: dict[str, dict[int, float]] = {}  # term -> {doc_idx: tf-idf}
+        self._doc_vectors: list[dict[str, float]] = []
+        self._build_index()
+
+    # ------------------------------------------------------------------
+    # helpers
+    # ------------------------------------------------------------------
+
+    def _tokenize(self, text: str) -> list[str]:
+        """Lowercase, strip punctuation, split on whitespace."""
+        text = text.lower()
+        text = re.sub(r"[^a-z0-9\s]", " ", text)
+        return [t for t in text.split() if len(t) > 1]
+
+    def _doc_text(self, chunk: StandardChunk) -> str:
+        """Concatenate all searchable fields of a chunk."""
+        parts = [
+            chunk.standard,
+            chunk.clause,
+            chunk.title,
+            chunk.text,
+            " ".join(chunk.keywords),
+            chunk.formula or "",
+            chunk.category,
+        ]
+        return " ".join(parts)
+
+    # ------------------------------------------------------------------
+    # index building
+    # ------------------------------------------------------------------
+
+    def _build_index(self):
+        N = len(self.chunks)
+        # document frequencies per term
+        df: dict[str, int] = {}
+        raw_tf: list[dict[str, int]] = []
+
+        for chunk in self.chunks:
+            tokens = self._tokenize(self._doc_text(chunk))
+            tf_raw: dict[str, int] = {}
+            for t in tokens:
+                tf_raw[t] = tf_raw.get(t, 0) + 1
+            raw_tf.append(tf_raw)
+            for t in tf_raw:
+                df[t] = df.get(t, 0) + 1
+
+        # compute TF-IDF for each document
+        self._doc_vectors = []
+        for i, chunk in enumerate(self.chunks):
+            total = sum(raw_tf[i].values()) or 1
+            vec: dict[str, float] = {}
+            for term, cnt in raw_tf[i].items():
+                tf = cnt / total
+                idf = math.log((N + 1) / (df[term] + 1)) + 1
+                vec[term] = tf * idf
+            self._doc_vectors.append(vec)
+
+        # inverted index: term -> {doc_idx: score}
+        self._index = {}
+        for idx, vec in enumerate(self._doc_vectors):
+            for term, score in vec.items():
+                if term not in self._index:
+                    self._index[term] = {}
+                self._index[term][idx] = score
+
+    # ------------------------------------------------------------------
+    # public API
+    # ------------------------------------------------------------------
+
+    def search(self, query: str, top_k: int = 5, category: str = "") -> list[dict]:
+        """
+        Return top_k results as dicts with keys:
+          rank, score, standard, clause, title, snippet, formula, category
+        """
+        tokens = self._tokenize(query)
+        if not tokens:
+            return []
+
+        N = len(self.chunks)
+        df_query: dict[str, int] = {}
+        for t in tokens:
+            df_query[t] = df_query.get(t, 0) + 1
+
+        # build query TF-IDF vector
+        total_q = len(tokens)
+        q_vec: dict[str, float] = {}
+        for term, cnt in df_query.items():
+            tf = cnt / total_q
+            idf_val = math.log((N + 1) / (self._index.get(term, {}).__len__() + 1)) + 1
+            q_vec[term] = tf * idf_val
+
+        # cosine similarity
+        scores: dict[int, float] = {}
+        for term, q_score in q_vec.items():
+            if term in self._index:
+                for doc_idx, d_score in self._index[term].items():
+                    scores[doc_idx] = scores.get(doc_idx, 0.0) + q_score * d_score
+
+        # normalise by document vector magnitude
+        for doc_idx in scores:
+            mag = math.sqrt(sum(v * v for v in self._doc_vectors[doc_idx].values()))
+            if mag > 0:
+                scores[doc_idx] /= mag
+
+        # filter by category if requested
+        if category:
+            scores = {
+                idx: s
+                for idx, s in scores.items()
+                if self.chunks[idx].category == category
+            }
+
+        # sort and return top_k
+        ranked = sorted(scores.items(), key=lambda x: x[1], reverse=True)[:top_k]
+
+        results = []
+        for rank, (idx, score) in enumerate(ranked, start=1):
+            chunk = self.chunks[idx]
+            snippet = chunk.text[:200].rstrip() + ("…" if len(chunk.text) > 200 else "")
+            results.append(
+                {
+                    "rank": rank,
+                    "score": round(score, 4),
+                    "standard": chunk.standard,
+                    "clause": chunk.clause,
+                    "title": chunk.title,
+                    "snippet": snippet,
+                    "formula": chunk.formula,
+                    "category": chunk.category,
+                }
+            )
+        return results
+
+    def get_clause(self, standard: str, clause: str) -> Optional[StandardChunk]:
+        """Exact lookup by standard name and clause ID (case-insensitive)."""
+        std_lower = standard.strip().lower()
+        clause_lower = clause.strip().lower()
+        for chunk in self.chunks:
+            if chunk.standard.lower() == std_lower and chunk.clause.lower() == clause_lower:
+                return chunk
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Part 4: StandardsQA
+# ---------------------------------------------------------------------------
+
+class StandardsQA:
+    """
+    Simple Q&A engine that uses StandardsSearchEngine to answer engineering questions.
+    """
+
+    def __init__(self, kb: Optional[list[StandardChunk]] = None):
+        self.engine = StandardsSearchEngine(kb or STANDARDS_KB)
+
+    # ------------------------------------------------------------------
+    # internal helpers
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _detect_intent(question: str) -> str:
+        """Classify question intent into broad categories."""
+        q = question.lower()
+        if any(w in q for w in ["formula", "equation", "calculate", "how to calculate", "expression"]):
+            return "formula"
+        if any(w in q for w in ["limit", "maximum", "minimum", "allowed", "allowable", "exceed"]):
+            return "limit"
+        if any(w in q for w in ["test", "testing", "pressure test", "hydrostatic", "pneumatic"]):
+            return "test"
+        if any(w in q for w in ["inspect", "inspection", "interval", "frequency"]):
+            return "inspection"
+        if any(w in q for w in ["weld", "welding", "procedure", "qualification"]):
+            return "welding"
+        if any(w in q for w in ["comply", "compliant", "compliance", "requirement"]):
+            return "compliance"
+        return "general"
+
+    @staticmethod
+    def _confidence(score: float) -> str:
+        if score > 0.15:
+            return "high"
+        if score > 0.07:
+            return "medium"
+        return "low"
+
+    # ------------------------------------------------------------------
+    # public API
+    # ------------------------------------------------------------------
+
+    def answer(self, question: str) -> dict:
+        """
+        Returns:
+          question, answer, references, formula, confidence
+        """
+        intent = self._detect_intent(question)
+        results = self.engine.search(question, top_k=5)
+
+        if not results:
+            return {
+                "question": question,
+                "answer": "No relevant standards found for this query.",
+                "references": [],
+                "formula": None,
+                "confidence": "low",
+            }
+
+        top = results[0]
+        top_chunk = self.engine.chunks[
+            next(
+                i
+                for i, c in enumerate(self.engine.chunks)
+                if c.clause == top["clause"] and c.standard == top["standard"]
+            )
+        ]
+
+        # Build answer text
+        if intent == "formula" and top_chunk.formula:
+            answer_text = (
+                f"Per {top_chunk.standard} §{top_chunk.clause} ({top_chunk.title}):\n"
+                f"{top_chunk.text}\n\nFormula: {top_chunk.formula}"
+            )
+        else:
+            answer_text = (
+                f"Per {top_chunk.standard} §{top_chunk.clause} ({top_chunk.title}):\n"
+                f"{top_chunk.text}"
+            )
+
+        # prefer result that has a formula if intent is 'formula'
+        best_formula = top_chunk.formula
+        if intent == "formula" and best_formula is None:
+            for r in results[1:]:
+                chunk = next(
+                    (c for c in self.engine.chunks if c.clause == r["clause"] and c.standard == r["standard"]),
+                    None,
+                )
+                if chunk and chunk.formula:
+                    best_formula = chunk.formula
+                    break
+
+        references = [
+            {"standard": r["standard"], "clause": r["clause"], "title": r["title"]}
+            for r in results
+        ]
+
+        return {
+            "question": question,
+            "answer": answer_text,
+            "references": references,
+            "formula": best_formula,
+            "confidence": self._confidence(top["score"]),
+        }
+
+    def check_compliance(
+        self,
+        parameter: str,
+        value: float,
+        unit: str = "",
+        service: str = "",
+    ) -> dict:
+        """
+        Rule-based compliance checker for common engineering parameters.
+        Returns: parameter, value, unit, service, compliant (bool), limit, reference, note
+        """
+        param = parameter.lower().replace("-", "_")
+        svc = service.lower()
+
+        # ---- hardness checks (sour / H2S service) ----
+        if "hardness" in param:
+            if "hv" in param or unit.lower() in ("hv", "hv10"):
+                limit = 250.0
+                limit_str = "250 HV"
+                ref = "NACE MR0175/ISO 15156 §7.1"
+                note = "Maximum hardness for C/LA steel in sour H2S service."
+            elif "hrc" in param or unit.lower() == "hrc":
+                limit = 22.0
+                limit_str = "22 HRC"
+                ref = "NACE MR0175/ISO 15156 §7.1"
+                note = "Maximum hardness for C/LA steel in sour H2S service."
+            elif "hb" in param or unit.lower() == "hb":
+                limit = 237.0
+                limit_str = "237 HB"
+                ref = "NACE MR0175/ISO 15156 §7.1"
+                note = "Maximum hardness for C/LA steel in sour H2S service."
+            else:
+                limit = 250.0
+                limit_str = "250 HV (assumed)"
+                ref = "NACE MR0175/ISO 15156 §7.1"
+                note = "Assuming HV units; specify unit for precise check."
+            compliant = value <= limit
+            return {
+                "parameter": parameter,
+                "value": value,
+                "unit": unit or "HV",
+                "service": service or "sour_h2s",
+                "compliant": compliant,
+                "limit": limit_str,
+                "reference": ref,
+                "note": note,
+            }
+
+        # ---- wall thickness / minimum thickness ----
+        if "thickness" in param or "wall" in param:
+            # generic check: value must be >= 1.6 mm (ASME UG-16(b))
+            limit = 1.6
+            compliant = value >= limit
+            return {
+                "parameter": parameter,
+                "value": value,
+                "unit": unit or "mm",
+                "service": service,
+                "compliant": compliant,
+                "limit": "1.6 mm minimum",
+                "reference": "ASME VIII Div 1 §UG-16(b)",
+                "note": "Minimum shell/head thickness exclusive of corrosion allowance.",
+            }
+
+        # ---- test pressure ----
+        if "test_pressure" in param or "test pressure" in param:
+            note = "Hydrostatic test pressure must be ≥ 1.3× MAWP (ASME) or ≥ 1.5× design (B31.3)."
+            return {
+                "parameter": parameter,
+                "value": value,
+                "unit": unit or "psi",
+                "service": service,
+                "compliant": None,
+                "limit": "1.3× MAWP (vessels) / 1.5× P_design (piping)",
+                "reference": "ASME VIII Div 1 §UG-99(b); ASME B31.3 §345",
+                "note": note,
+            }
+
+        # ---- joint efficiency / weld efficiency ----
+        if "joint" in param or "efficiency" in param:
+            if value > 1.0:
+                compliant = False
+                limit_str = "≤ 1.0"
+                note = "Joint efficiency E cannot exceed 1.0."
+            elif value >= 1.0:
+                compliant = True
+                limit_str = "1.0 (full RT required)"
+                note = "E=1.0 requires 100% radiography per ASME UW-11."
+            elif value >= 0.85:
+                compliant = True
+                limit_str = "0.85 (spot RT)"
+                note = "E=0.85 requires spot radiography per ASME UW-11."
+            else:
+                compliant = True
+                limit_str = "0.70 (no RT)"
+                note = "E=0.70 applies when no radiographic examination is performed."
+            return {
+                "parameter": parameter,
+                "value": value,
+                "unit": unit or "-",
+                "service": service,
+                "compliant": compliant,
+                "limit": limit_str,
+                "reference": "ASME VIII Div 1 §UW-11",
+                "note": note,
+            }
+
+        # ---- Miner's damage sum ----
+        if "miner" in param or "damage" in param or "fatigue_damage" in param:
+            limit = 1.0
+            compliant = value <= limit
+            return {
+                "parameter": parameter,
+                "value": value,
+                "unit": unit or "-",
+                "service": service or "fatigue",
+                "compliant": compliant,
+                "limit": "D ≤ 1.0",
+                "reference": "BS 7608 §8",
+                "note": "Cumulative fatigue damage per Miner's rule must not exceed 1.0.",
+            }
+
+        # ---- fallback: search-based ----
+        query = f"{parameter} {service} limit requirement"
+        results = self.engine.search(query, top_k=3)
+        ref_list = [f"{r['standard']} §{r['clause']}" for r in results]
+        return {
+            "parameter": parameter,
+            "value": value,
+            "unit": unit,
+            "service": service,
+            "compliant": None,
+            "limit": "See referenced clauses",
+            "reference": "; ".join(ref_list) if ref_list else "N/A",
+            "note": (
+                f"No built-in rule for '{parameter}'. "
+                "Consult the referenced clauses for applicable limits."
+            ),
+        }
+
+
+# ---------------------------------------------------------------------------
+# Part 5: Module-level convenience functions
+# ---------------------------------------------------------------------------
+
+_qa_engine: Optional[StandardsQA] = None
+
+
+def get_qa_engine() -> StandardsQA:
+    global _qa_engine
+    if _qa_engine is None:
+        _qa_engine = StandardsQA()
+    return _qa_engine
+
+
+def ask(question: str) -> dict:
+    """Ask a free-form engineering standards question."""
+    return get_qa_engine().answer(question)
+
+
+def search_standards(query: str, top_k: int = 5) -> list[dict]:
+    """Search the standards knowledge base and return ranked results."""
+    return get_qa_engine().engine.search(query, top_k=top_k)

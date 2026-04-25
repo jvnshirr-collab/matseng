@@ -1,0 +1,8 @@
+streamlit>=1.56,<2.0
+pandas>=2.0
+numpy>=1.26,<2.0
+reportlab>=4.0
+python-dotenv>=1.0
+sqlalchemy>=2.0
+scikit-learn>=1.5
+matplotlib>=3.8

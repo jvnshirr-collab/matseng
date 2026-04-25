@@ -1,0 +1,779 @@
+"""
+8 binary phase diagrams + Schaeffler/WRC-1992 weld microstructure prediction.
+"""
+from __future__ import annotations
+import math
+from dataclasses import dataclass
+
+from core.exceptions import InvalidInputError
+from core.logging import get_logger
+
+log = get_logger(__name__)
+
+
+@dataclass
+class PhaseRegionResult:
+    system: str
+    composition: float
+    temperature_c: float
+    region_name: str
+    phases: list[str]
+    notes: str = ""
+
+
+@dataclass
+class SchaefflerResult:
+    cr_eq: float
+    ni_eq: float
+    microstructure: str
+    ferrite_number: float
+    notes: str
+
+
+# Phase diagram definitions: boundary functions for each system
+def fe_c_phase_region(comp: float, temp: float) -> PhaseRegionResult:
+    """Fe-C binary phase diagram (0–6.67 wt% C, 0–1600 C)."""
+    if not 0 <= comp <= 6.67:
+        raise InvalidInputError("Carbon must be 0–6.67 wt%")
+    if not 0 <= temp <= 1600:
+        raise InvalidInputError("Temperature must be 0–1600 C")
+
+    ae3 = 910 - 230 * (comp ** 0.5)
+    ae1 = 727
+    acm = 727 + 25.9 * comp + 3.6 * comp ** 2
+    liquidus = 1538 - 90 * comp
+    eutectic = 1147
+
+    if temp >= liquidus:
+        return PhaseRegionResult("Fe-C", comp, temp, "Liquid", ["L"])
+    if comp <= 0.022:
+        if temp > ae3:
+            return PhaseRegionResult("Fe-C", comp, temp, "Austenite", ["gamma"])
+        elif temp > ae1:
+            return PhaseRegionResult("Fe-C", comp, temp, "Ferrite + Austenite", ["alpha", "gamma"])
+        else:
+            return PhaseRegionResult("Fe-C", comp, temp, "Ferrite", ["alpha"])
+    elif comp < 0.77:
+        if temp > ae3:
+            return PhaseRegionResult("Fe-C", comp, temp, "Austenite", ["gamma"])
+        elif temp > ae1:
+            return PhaseRegionResult("Fe-C", comp, temp, "Ferrite + Austenite", ["alpha", "gamma"])
+        else:
+            return PhaseRegionResult("Fe-C", comp, temp, "Ferrite + Pearlite", ["alpha", "P"])
+    elif abs(comp - 0.77) < 0.05:
+        if temp > ae1 + 10:
+            return PhaseRegionResult("Fe-C", comp, temp, "Austenite", ["gamma"])
+        else:
+            return PhaseRegionResult("Fe-C", comp, temp, "Pearlite", ["P"])
+    elif comp < 2.14:
+        if temp > acm:
+            return PhaseRegionResult("Fe-C", comp, temp, "Austenite", ["gamma"])
+        elif temp > ae1:
+            return PhaseRegionResult("Fe-C", comp, temp, "Austenite + Cementite", ["gamma", "Fe3C"])
+        else:
+            return PhaseRegionResult("Fe-C", comp, temp, "Pearlite + Cementite", ["P", "Fe3C"])
+    else:
+        if temp > eutectic:
+            return PhaseRegionResult("Fe-C", comp, temp, "Austenite + Liquid", ["gamma", "L"])
+        else:
+            return PhaseRegionResult("Fe-C", comp, temp, "Ledeburite", ["gamma", "Fe3C"])
+
+
+def fe_cr_phase_region(comp: float, temp: float) -> PhaseRegionResult:
+    """Fe-Cr binary (0–100 wt% Cr)."""
+    if not 0 <= comp <= 100:
+        raise InvalidInputError("Cr must be 0–100 wt%")
+    if temp > 1863:
+        return PhaseRegionResult("Fe-Cr", comp, temp, "Liquid", ["L"])
+    if 12 <= comp <= 70 and 565 <= temp <= 830:
+        return PhaseRegionResult("Fe-Cr", comp, temp,
+            "Sigma phase region", ["sigma"],
+            "Sigma phase embrittlement risk in stainless steels")
+    if comp < 12:
+        if temp > 912:
+            return PhaseRegionResult("Fe-Cr", comp, temp, "Austenite (gamma)", ["gamma"])
+        else:
+            return PhaseRegionResult("Fe-Cr", comp, temp, "Ferrite (alpha)", ["alpha"])
+    return PhaseRegionResult("Fe-Cr", comp, temp, "BCC Ferrite", ["alpha"])
+
+
+def fe_ni_phase_region(comp: float, temp: float) -> PhaseRegionResult:
+    """Fe-Ni binary (0–100 wt% Ni)."""
+    if not 0 <= comp <= 100:
+        raise InvalidInputError("Ni must be 0–100 wt%")
+    ms = 550 - 12 * comp  # approximate Ms
+    if temp > 1455:
+        return PhaseRegionResult("Fe-Ni", comp, temp, "Liquid", ["L"])
+    if comp > 30 and temp < ms:
+        return PhaseRegionResult("Fe-Ni", comp, temp, "Martensite", ["M"],
+            "Martensite stable below Ms")
+    if 28 <= comp <= 38 and temp < 400:
+        return PhaseRegionResult("Fe-Ni", comp, temp, "Invar region (FCC)",
+            ["gamma"], "Low thermal expansion (Invar effect)")
+    if comp > 5 and temp > 723:
+        return PhaseRegionResult("Fe-Ni", comp, temp, "Austenite (FCC)", ["gamma"])
+    return PhaseRegionResult("Fe-Ni", comp, temp, "BCC Ferrite + FCC", ["alpha", "gamma"])
+
+
+def al_cu_phase_region(comp: float, temp: float) -> PhaseRegionResult:
+    """Al-Cu binary (0–33 wt% Cu)."""
+    if not 0 <= comp <= 33:
+        raise InvalidInputError("Cu must be 0–33 wt%")
+    solvus = 548 - 10 * comp
+    solidus = 660 - 8.5 * comp
+    if temp >= solidus:
+        return PhaseRegionResult("Al-Cu", comp, temp, "Liquid", ["L"])
+    if comp <= 5.65 and temp > solvus:
+        return PhaseRegionResult("Al-Cu", comp, temp,
+            "Alpha (Al solid solution)", ["alpha"], "Single phase, solutionised")
+    if comp <= 5.65:
+        return PhaseRegionResult("Al-Cu", comp, temp,
+            "Alpha + Theta (Al2Cu)", ["alpha", "theta"],
+            "Age-hardening precipitation region")
+    return PhaseRegionResult("Al-Cu", comp, temp, "Alpha + Theta", ["alpha", "theta"])
+
+
+def al_si_phase_region(comp: float, temp: float) -> PhaseRegionResult:
+    """Al-Si binary (0–30 wt% Si). Eutectic at 12.6% Si, 577 C."""
+    if not 0 <= comp <= 30:
+        raise InvalidInputError("Si must be 0–30 wt%")
+    eutectic_t = 577
+    liquidus = 660 - 6.5 * comp if comp <= 12.6 else 577 + 10 * (comp - 12.6)
+    if temp > liquidus:
+        return PhaseRegionResult("Al-Si", comp, temp, "Liquid", ["L"])
+    if temp > eutectic_t:
+        if comp < 12.6:
+            return PhaseRegionResult("Al-Si", comp, temp,
+                "Alpha + Liquid", ["alpha", "L"])
+        else:
+            return PhaseRegionResult("Al-Si", comp, temp,
+                "Si + Liquid", ["Si", "L"])
+    if comp < 1.6:
+        return PhaseRegionResult("Al-Si", comp, temp,
+            "Alpha (Al solid solution)", ["alpha"])
+    if abs(comp - 12.6) < 1.0:
+        return PhaseRegionResult("Al-Si", comp, temp,
+            "Eutectic (Alpha + Si)", ["alpha", "Si"], "Near-eutectic casting alloy")
+    return PhaseRegionResult("Al-Si", comp, temp, "Alpha + Si", ["alpha", "Si"])
+
+
+def ti_al_phase_region(comp: float, temp: float) -> PhaseRegionResult:
+    """Ti-Al binary (0–25 at% Al). Beta-transus key for Ti-6Al-4V."""
+    if not 0 <= comp <= 25:
+        raise InvalidInputError("Al must be 0–25 at%")
+    beta_transus = 882 + 21 * comp  # approximate
+    if temp > 1670:
+        return PhaseRegionResult("Ti-Al", comp, temp, "Liquid", ["L"])
+    if temp > beta_transus:
+        return PhaseRegionResult("Ti-Al", comp, temp, "Beta (BCC)", ["beta"],
+            "Single-phase beta field")
+    if temp > beta_transus - 100:
+        return PhaseRegionResult("Ti-Al", comp, temp,
+            "Alpha + Beta", ["alpha", "beta"],
+            "Two-phase processing window for Ti-6Al-4V")
+    return PhaseRegionResult("Ti-Al", comp, temp, "Alpha (HCP)", ["alpha"],
+        "Alpha phase dominant at low temperature")
+
+
+def ni_cr_phase_region(comp: float, temp: float) -> PhaseRegionResult:
+    """Ni-Cr binary (0–50 wt% Cr). Sigma phase window."""
+    if not 0 <= comp <= 50:
+        raise InvalidInputError("Cr must be 0–50 wt%")
+    if temp > 1455:
+        return PhaseRegionResult("Ni-Cr", comp, temp, "Liquid", ["L"])
+    if 20 <= comp <= 45 and 600 <= temp <= 900:
+        return PhaseRegionResult("Ni-Cr", comp, temp,
+            "Sigma phase risk", ["gamma", "sigma"],
+            "Long-term aging may form sigma phase")
+    return PhaseRegionResult("Ni-Cr", comp, temp,
+        "FCC Solid Solution (gamma)", ["gamma"])
+
+
+def cu_zn_phase_region(comp: float, temp: float) -> PhaseRegionResult:
+    """Cu-Zn binary (0–70 wt% Zn). Brass alpha/beta/beta-prime."""
+    if not 0 <= comp <= 70:
+        raise InvalidInputError("Zn must be 0–70 wt%")
+    # Approximate liquidus: 1085 at 0% Zn, 420 at 100% Zn
+    liquidus = 1085 - 9.5 * comp
+    if temp > liquidus:
+        return PhaseRegionResult("Cu-Zn", comp, temp, "Liquid", ["L"])
+    if comp <= 35:
+        return PhaseRegionResult("Cu-Zn", comp, temp,
+            "α (FCC Cu solid solution)", ["alpha"],
+            "Ductile, cold-workable — cartridge brass at ~30% Zn")
+    if comp <= 45:
+        return PhaseRegionResult("Cu-Zn", comp, temp,
+            "α+β (Naval brass / Muntz metal range)", ["alpha", "beta"],
+            "Two-phase brass — good hot workability, naval brass ~40% Zn")
+    if comp <= 55:
+        return PhaseRegionResult("Cu-Zn", comp, temp,
+            "β (BCC ordered)", ["beta"], "Ordered BCC phase")
+    return PhaseRegionResult("Cu-Zn", comp, temp,
+        "β' (disordered BCC)", ["beta_prime"], "Disordered BCC phase")
+
+
+def al_mg_phase_region(comp: float, temp: float) -> PhaseRegionResult:
+    """Al-Mg binary (0–37 wt% Mg). Basis of 5xxx series alloys.
+
+    Key features:
+    - α (Al) solid solution to ~2% Mg at RT, ~15% Mg at 450 °C
+    - Al3Mg2 (β phase) precipitates in sensitised alloys (>3% Mg, 50–200 °C)
+    - Relevant alloys: 5052, 5083, 5086 — marine/cryogenic use
+    """
+    if not 0 <= comp <= 37:
+        raise InvalidInputError("Mg must be 0–37 wt%")
+    if not 0 <= temp <= 700:
+        raise InvalidInputError("Temperature must be 0–700 °C")
+
+    # Approximate liquidus: 660 °C at 0% Mg, 450 °C at 37% Mg
+    liquidus = 660 - 5.7 * comp
+    if temp > liquidus:
+        return PhaseRegionResult("Al-Mg", comp, temp, "Liquid", ["L"])
+
+    # Sensitisation risk zone: 3–6% Mg, 50–200 °C
+    if 3 <= comp <= 6 and 50 <= temp <= 200:
+        return PhaseRegionResult("Al-Mg", comp, temp,
+            "Sensitisation risk (avoid sustained exposure)",
+            ["alpha", "beta"],
+            "Al3Mg2 (β) precipitation along grain boundaries — "
+            "risk of stress-corrosion cracking in 5xxx alloys")
+
+    # α solid solution boundary: solvus line from ~2% Mg at RT to ~15% Mg at 450 °C
+    solvus_comp = 2.0 + (13.0 / 450.0) * min(temp, 450)
+    if comp <= solvus_comp:
+        return PhaseRegionResult("Al-Mg", comp, temp,
+            "α (Al solid solution)", ["alpha"],
+            "Single-phase aluminium solid solution")
+
+    # α + Al3Mg2 (β) two-phase region
+    if comp <= 15:
+        return PhaseRegionResult("Al-Mg", comp, temp,
+            "α + Al3Mg2 (β)", ["alpha", "beta"],
+            "Two-phase field — Al3Mg2 strengthens 5xxx series alloys")
+
+    return PhaseRegionResult("Al-Mg", comp, temp,
+        "Al3Mg2 (β) + Al", ["beta", "alpha"],
+        "Mg-rich region; β phase dominant")
+
+
+def fe_mo_phase_region(comp: float, temp: float) -> PhaseRegionResult:
+    """Fe-Mo binary phase diagram (0–30 wt% Mo, 0–2000°C)."""
+    if not 0 <= comp <= 30:
+        raise InvalidInputError("Mo must be 0–30 wt%")
+    if not 0 <= temp <= 2000:
+        raise InvalidInputError("Temperature must be 0–2000°C")
+
+    # Approximate Fe-Mo phase boundaries
+    # Liquidus/solidus (Mo melts at 2623°C, Fe at 1538°C)
+    liquidus = 1538 + 36.5 * comp      # rises with Mo content
+    solidus  = 1510 + 30.0 * comp
+
+    # Mo stabilises ferrite (alpha/delta), suppresses austenite loop
+    # Gamma loop closes at ~3 wt% Mo at ~1300°C
+    # Fe2Mo (Laves phase) forms at ~33% Mo
+    gamma_close_mo = 3.0
+    if temp > liquidus:
+        return PhaseRegionResult("Fe-Mo", comp, temp, "Liquid", ["L"])
+    if temp > solidus:
+        return PhaseRegionResult("Fe-Mo", comp, temp, "Liquid + delta-Fe", ["L", "delta"])
+    if temp > 1200 and comp < gamma_close_mo:
+        return PhaseRegionResult("Fe-Mo", comp, temp, "Austenite (gamma)", ["gamma"],
+            "Mo-poor austenite; Mo < 3% keeps gamma stable")
+    if temp > 900 and comp < gamma_close_mo:
+        return PhaseRegionResult("Fe-Mo", comp, temp, "Austenite + alpha", ["gamma", "alpha"])
+    if comp > 25:
+        return PhaseRegionResult("Fe-Mo", comp, temp, "Fe2Mo (Laves) + alpha", ["Fe2Mo", "alpha"],
+            "Laves phase embrittlement risk above 25% Mo")
+    return PhaseRegionResult("Fe-Mo", comp, temp, "Ferrite (alpha)", ["alpha"],
+        "Mo strongly stabilises BCC ferrite; used in 400-series SS and Mo tool steels")
+
+
+def ni_al_phase_region(comp: float, temp: float) -> PhaseRegionResult:
+    """Ni-Al binary phase diagram (0–35 wt% Al, 0–1700°C) — key for superalloy gamma/gamma' design."""
+    if not 0 <= comp <= 35:
+        raise InvalidInputError("Al must be 0–35 wt%")
+    if not 0 <= temp <= 1700:
+        raise InvalidInputError("Temperature must be 0–1700°C")
+
+    # Key features: gamma (FCC Ni solid solution), gamma' (Ni3Al ordered L12)
+    liquidus  = 1455 + 2.5 * comp          # approximate
+    solidus   = 1440 + 2.0 * comp
+    gamma_solvus = 1150 + 20.0 * comp      # gamma' solvus temperature
+    ni3al_boundary = 22.0                  # ~22 wt% Al is Ni3Al stoichiometry
+
+    if temp > liquidus:
+        return PhaseRegionResult("Ni-Al", comp, temp, "Liquid", ["L"])
+    if temp > solidus:
+        return PhaseRegionResult("Ni-Al", comp, temp, "Liquid + gamma", ["L", "gamma"])
+    if comp < 10:
+        if temp > gamma_solvus:
+            return PhaseRegionResult("Ni-Al", comp, temp, "gamma (FCC)", ["gamma"],
+                "Solid solution — no gamma prime at this Al level/temperature")
+        return PhaseRegionResult("Ni-Al", comp, temp, "gamma + gamma'", ["gamma", "gamma_prime"],
+            "Two-phase microstructure — basis of superalloy strength (Ni3Al precipitates)")
+    if comp < ni3al_boundary:
+        if temp > gamma_solvus + 50:
+            return PhaseRegionResult("Ni-Al", comp, temp, "gamma (FCC)", ["gamma"])
+        return PhaseRegionResult("Ni-Al", comp, temp, "gamma + gamma'", ["gamma", "gamma_prime"],
+            "High gamma' fraction (>50%) — typical of single-crystal superalloys like CMSX-4")
+    return PhaseRegionResult("Ni-Al", comp, temp, "gamma' (Ni3Al) + NiAl (beta)", ["gamma_prime", "beta"],
+        "NiAl (B2) intermetallic — brittle, used in bond coats")
+
+
+def cu_ni_phase_region(comp: float, temp: float) -> PhaseRegionResult:
+    """Cu-Ni isomorphous system (0–100 wt% Ni, 0–1500°C) — complete solid solubility."""
+    if not 0 <= comp <= 100:
+        raise InvalidInputError("Ni must be 0–100 wt%")
+    if not 0 <= temp <= 1500:
+        raise InvalidInputError("Temperature must be 0–1500°C")
+
+    # Liquidus and solidus for complete solid solution (Vegard's law approximation)
+    # Cu melts at 1084°C, Ni at 1455°C
+    x_ni = comp / 100.0
+    liquidus = 1084 + (1455 - 1084) * x_ni + 120 * x_ni * (1 - x_ni)   # slight asymmetry
+    solidus  = 1084 + (1455 - 1084) * x_ni - 50  * x_ni * (1 - x_ni)
+
+    if temp > liquidus:
+        return PhaseRegionResult("Cu-Ni", comp, temp, "Liquid", ["L"],
+            "Cu-Ni is fully miscible in liquid and solid state")
+    if temp > solidus:
+        return PhaseRegionResult("Cu-Ni", comp, temp, "Liquid + Solid Solution", ["L", "alpha"],
+            "Two-phase liquid+solid region (mushy zone)")
+    # Below solidus: single FCC solid solution at all compositions
+    if comp < 5:
+        note = "Copper-rich Cu-Ni alloy — UNS C70600 (90Cu-10Ni) region"
+    elif comp < 35:
+        note = "Cu-Ni alloys: 70Cu-30Ni (C71500) used in marine condensers"
+    elif comp < 65:
+        note = "Mid-range Cu-Ni — Monel K-500 region (~67Ni-30Cu)"
+    else:
+        note = "Ni-rich Cu-Ni — Monel 400 and similar"
+    return PhaseRegionResult("Cu-Ni", comp, temp, "FCC Solid Solution (alpha)", ["alpha"], note)
+
+
+def fe_cr_ni_simplified(comp: float, temp: float) -> PhaseRegionResult:
+    """
+    Fe-Cr (pseudo-binary with 8% Ni) — simplified ternary slice.
+    Represents 300-series stainless steel microstructure vs Cr content.
+    Composition axis = wt% Cr (8–30%), with ~8% Ni fixed.
+    """
+    if not 8 <= comp <= 30:
+        raise InvalidInputError("Cr must be 8–30 wt% for this ternary slice")
+    if not 0 <= temp <= 1600:
+        raise InvalidInputError("Temperature must be 0–1600°C")
+
+    # Boundaries for Fe-Cr-Ni ternary at 8% Ni (Schaeffler-type)
+    # Austenite dominant at low Cr/high Ni; ferrite increases with Cr
+    liquidus = 1480 + 4 * (comp - 18)
+    if temp > liquidus:
+        return PhaseRegionResult("Fe-Cr-Ni (8%Ni)", comp, temp, "Liquid", ["L"])
+    if temp > 1300:
+        if comp < 20:
+            return PhaseRegionResult("Fe-Cr-Ni (8%Ni)", comp, temp, "Austenite (gamma)", ["gamma"])
+        return PhaseRegionResult("Fe-Cr-Ni (8%Ni)", comp, temp, "delta-Fe + gamma", ["delta", "gamma"])
+    if comp < 12:
+        return PhaseRegionResult("Fe-Cr-Ni (8%Ni)", comp, temp, "Martensite (alpha')", ["martensite"],
+            f"Low Cr ({comp:.0f}%) with 8% Ni — borderline austenitic/martensitic SS like 410/420")
+    if comp < 16:
+        return PhaseRegionResult("Fe-Cr-Ni (8%Ni)", comp, temp, "Austenite + Martensite", ["gamma", "martensite"],
+            "Transition zone — duplex martensitic/austenitic")
+    if comp < 22:
+        return PhaseRegionResult("Fe-Cr-Ni (8%Ni)", comp, temp, "Austenite (gamma)", ["gamma"],
+            f"Stable austenite: {comp:.0f}Cr-8Ni — typical 304 ({18:.0f}Cr) / 316 ({18:.0f}Cr-2Mo) region")
+    # Above 22% Cr with only 8% Ni — sigma phase risk
+    if 600 <= temp <= 1000 and comp > 25:
+        return PhaseRegionResult("Fe-Cr-Ni (8%Ni)", comp, temp, "Sigma phase + gamma", ["sigma", "gamma"],
+            "DANGER: sigma phase embrittlement zone (475°C-1000°C, Cr > 25%)")
+    return PhaseRegionResult("Fe-Cr-Ni (8%Ni)", comp, temp, "Austenite + Ferrite (duplex)", ["gamma", "alpha"],
+        f"Duplex SS region: {comp:.0f}Cr-8Ni — similar to 2205/2507 region")
+
+
+def ti_v_phase_region(comp: float, temp: float) -> PhaseRegionResult:
+    """Ti-V binary (0–30 wt% V, 0–2000°C) — key for beta-Ti alloys."""
+    if not 0 <= comp <= 30:
+        raise InvalidInputError("V must be 0–30 wt%")
+    if not 0 <= temp <= 2000:
+        raise InvalidInputError("Temperature must be 0–2000°C")
+
+    # Ti melts 1668°C, V melts 1910°C
+    liquidus = 1668 + 8.1 * comp
+    solidus  = 1630 + 7.5 * comp
+    # Beta transus decreases initially then rises
+    # Ti-6Al-4V has ~4% V; beta transus ~995°C
+    # V strongly stabilises beta (BCC); beta_transus ≈ 882 - 17*V + 0.3*V²
+    beta_transus = 882 - 17 * comp + 0.3 * comp**2
+    beta_transus = max(beta_transus, 600)
+
+    if temp > liquidus:
+        return PhaseRegionResult("Ti-V", comp, temp, "Liquid", ["L"])
+    if temp > solidus:
+        return PhaseRegionResult("Ti-V", comp, temp, "Liquid + beta (BCC)", ["L", "beta"])
+    if temp > beta_transus:
+        return PhaseRegionResult("Ti-V", comp, temp, "Beta (BCC Ti-V)", ["beta"],
+            f"Beta phase stable above {beta_transus:.0f}°C — solution treatment temperature for beta-Ti alloys")
+    if comp < 5:
+        if temp > 500:
+            return PhaseRegionResult("Ti-V", comp, temp, "Alpha + Beta", ["alpha", "beta"],
+                "Near-alpha/alpha-beta region (Ti-6Al-4V at 4% V has ~5-15% beta)")
+        return PhaseRegionResult("Ti-V", comp, temp, "Alpha (HCP Ti)", ["alpha"],
+            "Alpha-dominant microstructure (low V content)")
+    if comp < 15:
+        return PhaseRegionResult("Ti-V", comp, temp, "Alpha + Beta (alpha-beta alloy)", ["alpha", "beta"],
+            f"Alpha+beta field: {comp:.0f}% V — typical of Ti-6Al-4V (4%V) to Ti-3Al-8V-6Cr-4Mo region")
+    return PhaseRegionResult("Ti-V", comp, temp, "Beta (BCC) + omega", ["beta", "omega"],
+        "Beta-rich: metastable beta + omega phase — Ti-15V-3Cr-3Al-3Sn region; athermal omega can embrittle")
+
+
+def pb_sn_phase_region(comp: float, temp: float) -> PhaseRegionResult:
+    """Pb-Sn binary (0–100 wt% Sn, 0–400°C) — classic solder/eutectic system."""
+    if not 0 <= comp <= 100:
+        raise InvalidInputError("Sn must be 0–100 wt%")
+    if not 0 <= temp <= 400:
+        raise InvalidInputError("Temperature must be 0–400°C")
+
+    # Pb-Sn eutectic: 61.9 wt% Sn at 183°C
+    eutectic_comp = 61.9
+    eutectic_temp = 183.0
+    # Liquidus: parabolic from Pb (327°C) to eutectic to Sn (232°C)
+    if comp <= eutectic_comp:
+        liquidus = 327 - 2.33 * comp + 0.0057 * comp**2
+    else:
+        liquidus = 232 + (183 - 232) * ((comp - 100) / (eutectic_comp - 100))**2
+
+    # Alpha (Pb-rich solid solution): max ~19 wt% Sn at 183°C
+    alpha_solvus = 19.2 - 0.16 * (183 - temp) if temp < 183 else 19.2
+    alpha_solvus = max(alpha_solvus, 2.0)
+
+    # Beta (Sn-rich solid solution): max ~3 wt% Pb at 183°C
+    beta_boundary = 97.5 + 0.02 * (183 - temp) if temp < 183 else 97.5
+
+    if temp >= liquidus:
+        return PhaseRegionResult("Pb-Sn", comp, temp, "Liquid", ["L"],
+            f"Pb-Sn solder alloy; eutectic at 61.9% Sn, 183°C (60/40 solder: Sn60Pb40)")
+    if comp < alpha_solvus:
+        return PhaseRegionResult("Pb-Sn", comp, temp, "Alpha (Pb-rich solid solution)", ["alpha"],
+            "Pb-rich phase; soft and ductile")
+    if comp > beta_boundary:
+        return PhaseRegionResult("Pb-Sn", comp, temp, "Beta (Sn-rich solid solution)", ["beta"],
+            "Sn-rich phase; white tin structure")
+    if abs(temp - eutectic_temp) < 5 and abs(comp - eutectic_comp) < 3:
+        return PhaseRegionResult("Pb-Sn", comp, temp, "Eutectic (alpha + beta lamellar)", ["alpha", "beta"],
+            "Classic 60/40 solder eutectic — finest lamellar spacing, best shear strength")
+    return PhaseRegionResult("Pb-Sn", comp, temp, "Alpha + Beta (two-phase)", ["alpha", "beta"],
+        "Sub-eutectic two-phase region — hypoeutectic (Pb-rich) or hypereutectic (Sn-rich)")
+
+
+# ---------------------------------------------------------------------------
+# Additional binary phase diagram systems
+# ---------------------------------------------------------------------------
+
+def fe_si_phase_region(comp: float, temp: float) -> PhaseRegionResult:
+    """Fe-Si binary (0–20 wt% Si). Silicon steels and electrical steels.
+    >2% Si fully stabilises ferrite (closes gamma loop). """
+    if not 0 <= comp <= 20:
+        raise InvalidInputError("Si must be 0–20 wt%")
+    solidus = 1480.0 - comp * 20.0
+    if temp >= solidus:
+        return PhaseRegionResult("Fe-Si", comp, temp, "Liquid", ["L"],
+            "Fe-Si melt; solidus depressed by Si")
+    if comp > 2.0:
+        return PhaseRegionResult("Fe-Si", comp, temp, "Ferrite (alpha)", ["alpha"],
+            ">2% Si closes the gamma loop; fully ferritic at all temperatures below solidus")
+    # Low Si: gamma loop exists
+    ae3 = 910.0 - 20.0 * comp
+    ae1 = 723.0
+    if temp > ae3:
+        return PhaseRegionResult("Fe-Si", comp, temp, "Austenite (gamma)", ["gamma"])
+    if temp > ae1:
+        return PhaseRegionResult("Fe-Si", comp, temp, "Austenite + Ferrite", ["gamma", "alpha"])
+    return PhaseRegionResult("Fe-Si", comp, temp, "Ferrite + Pearlite", ["alpha", "P"],
+        "Electrical steel region; Si reduces hysteresis losses")
+
+
+def fe_mn_phase_region(comp: float, temp: float) -> PhaseRegionResult:
+    """Fe-Mn binary (0–30 wt% Mn). Hadfield austenitic Mn steel (12-14% Mn)."""
+    if not 0 <= comp <= 30:
+        raise InvalidInputError("Mn must be 0–30 wt%")
+    liquidus = 1500.0 - comp * 3.0
+    if temp >= liquidus:
+        return PhaseRegionResult("Fe-Mn", comp, temp, "Liquid", ["L"])
+    ms = 550.0 - 30.0 * comp   # Ms temperature approximation
+    if comp > 12.0 and temp > max(ms, -50.0):
+        return PhaseRegionResult("Fe-Mn", comp, temp, "Austenite (FCC)", ["gamma"],
+            "Hadfield steel region (12-14% Mn); fully austenitic; excellent work hardening")
+    if comp < 5.0 and temp < ms:
+        return PhaseRegionResult("Fe-Mn", comp, temp, "Martensite", ["M"],
+            "Low Mn; martensite forms on quenching")
+    if 5.0 <= comp <= 12.0:
+        return PhaseRegionResult("Fe-Mn", comp, temp, "Austenite + Ferrite", ["gamma", "alpha"],
+            "Two-phase region; Mn stabilises austenite progressively")
+    return PhaseRegionResult("Fe-Mn", comp, temp, "Ferrite", ["alpha"])
+
+
+def fe_w_phase_region(comp: float, temp: float) -> PhaseRegionResult:
+    """Fe-W binary (0–25 wt% W). Tool steels (M2 ~6% W)."""
+    if not 0 <= comp <= 25:
+        raise InvalidInputError("W must be 0–25 wt%")
+    liquidus = 1535.0 + comp * 20.0
+    if temp >= liquidus:
+        return PhaseRegionResult("Fe-W", comp, temp, "Liquid", ["L"])
+    if comp >= 20.0 and temp < 900.0:
+        return PhaseRegionResult("Fe-W", comp, temp, "Mu phase + Ferrite", ["mu", "alpha"],
+            "WARNING: mu-phase embrittlement above 20% W below 900°C")
+    if comp > 5.0 and temp < 900.0:
+        return PhaseRegionResult("Fe-W", comp, temp, "Ferrite + M6C carbide", ["alpha", "M6C"],
+            "W forms M6C (Fe3W3C) carbide; key hardener in high-speed steels")
+    if comp <= 5.0 and 900.0 <= temp <= 1200.0:
+        return PhaseRegionResult("Fe-W", comp, temp, "Austenite (gamma)", ["gamma"],
+            "W dissolves in austenite; raises A3 temperature")
+    return PhaseRegionResult("Fe-W", comp, temp, "Ferrite + M6C", ["alpha", "M6C"])
+
+
+def fe_v_phase_region(comp: float, temp: float) -> PhaseRegionResult:
+    """Fe-V binary (0–10 wt% V). Vanadium carbide former; grain refiner."""
+    if not 0 <= comp <= 10:
+        raise InvalidInputError("V must be 0–10 wt%")
+    liquidus = 1535.0 + comp * 50.0
+    if temp >= liquidus:
+        return PhaseRegionResult("Fe-V", comp, temp, "Liquid", ["L"])
+    if comp > 2.0 and temp < 900.0:
+        return PhaseRegionResult("Fe-V", comp, temp, "Ferrite + MC carbide (VC)", ["alpha", "VC"],
+            "V is a strong carbide former; VC precipitates pin grain boundaries")
+    if comp <= 1.0 and 850.0 <= temp <= 1200.0:
+        return PhaseRegionResult("Fe-V", comp, temp, "Austenite (gamma)", ["gamma"],
+            "V in solution; raises Ae3 slightly")
+    if comp > 2.0 and temp > 900.0:
+        return PhaseRegionResult("Fe-V", comp, temp, "Ferrite", ["alpha"],
+            "V stabilises ferrite (closes gamma loop above ~2% V)")
+    return PhaseRegionResult("Fe-V", comp, temp, "Ferrite + Pearlite", ["alpha", "P"])
+
+
+def al_zn_phase_region(comp: float, temp: float) -> PhaseRegionResult:
+    """Al-Zn binary (0–40 wt% Zn). 7xxx series age-hardening alloys."""
+    if not 0 <= comp <= 40:
+        raise InvalidInputError("Zn must be 0–40 wt%")
+    liquidus = 660.0 - comp * 3.5
+    if temp >= liquidus:
+        return PhaseRegionResult("Al-Zn", comp, temp, "Liquid", ["L"])
+    # GP zones / MgZn2 precipitation window (simplified — ignores Mg)
+    if 5.0 <= comp <= 10.0 and temp <= 150.0:
+        return PhaseRegionResult("Al-Zn", comp, temp,
+            "Alpha + MgZn2 precipitate (age hardening)", ["alpha", "MgZn2"],
+            "7075 T6 peak aging window ~120°C; GP zones → eta (MgZn2)")
+    if comp <= 10.0 and temp <= 200.0:
+        return PhaseRegionResult("Al-Zn", comp, temp, "Alpha (Al solid solution)", ["alpha"],
+            "Zn in solid solution; 7xxx alloys solution-treated above 450°C")
+    if comp > 10.0:
+        return PhaseRegionResult("Al-Zn", comp, temp, "Alpha + Beta (Zn-rich)", ["alpha", "beta"])
+    return PhaseRegionResult("Al-Zn", comp, temp, "Alpha (Al solid solution)", ["alpha"])
+
+
+def mg_al_phase_region(comp: float, temp: float) -> PhaseRegionResult:
+    """Mg-Al binary (0–30 wt% Al). AZ series: AZ31 (3%Al), AZ91 (9%Al)."""
+    if not 0 <= comp <= 30:
+        raise InvalidInputError("Al must be 0–30 wt%")
+    liquidus = 650.0 - comp * 5.0
+    eutectic_t = 437.0
+    if temp >= liquidus:
+        return PhaseRegionResult("Mg-Al", comp, temp, "Liquid", ["L"])
+    if comp > 32.0:
+        return PhaseRegionResult("Mg-Al", comp, temp, "Beta (Mg17Al12)", ["beta"],
+            "Intermetallic Mg17Al12; brittle; detrimental to corrosion")
+    if 2.0 <= comp <= 12.0 and temp < eutectic_t:
+        return PhaseRegionResult("Mg-Al", comp, temp,
+            "Alpha-Mg + Beta (Mg17Al12)", ["alpha_Mg", "beta"],
+            "AZ91 9%Al: beta phase at grain boundaries reduces corrosion resistance; "
+            "solution treat at 415°C to dissolve beta")
+    if comp < 2.0:
+        return PhaseRegionResult("Mg-Al", comp, temp, "Alpha-Mg (solid solution)", ["alpha_Mg"],
+            "AZ31 3%Al; single-phase wrought alloy; good formability")
+    return PhaseRegionResult("Mg-Al", comp, temp, "Alpha-Mg + Beta", ["alpha_Mg", "beta"])
+
+
+def ni_mo_phase_region(comp: float, temp: float) -> PhaseRegionResult:
+    """Ni-Mo binary (0–35 wt% Mo). Hastelloy B alloys (~28% Mo)."""
+    if not 0 <= comp <= 35:
+        raise InvalidInputError("Mo must be 0–35 wt%")
+    liquidus = 1455.0 - comp * 8.0
+    if temp >= liquidus:
+        return PhaseRegionResult("Ni-Mo", comp, temp, "Liquid", ["L"])
+    if comp >= 15.0 and temp < 600.0:
+        return PhaseRegionResult("Ni-Mo", comp, temp,
+            "Gamma + Ni4Mo (ordered)", ["gamma", "Ni4Mo"],
+            "WARNING: Ni4Mo ordering embrittlement; avoid 540–870°C (sensitisation range)")
+    if 15.0 <= comp <= 25.0 and 300.0 <= temp <= 600.0:
+        return PhaseRegionResult("Ni-Mo", comp, temp,
+            "Ni4Mo ordered phase", ["Ni4Mo"],
+            "Ordered FCC superstructure; long-time ageing at 540°C causes embrittlement")
+    if comp <= 15.0 and temp > 300.0:
+        return PhaseRegionResult("Ni-Mo", comp, temp, "Gamma (FCC)", ["gamma"],
+            "Hastelloy B region; Mo in solid solution; excellent reducing acid resistance")
+    return PhaseRegionResult("Ni-Mo", comp, temp, "Gamma (FCC)", ["gamma"])
+
+
+def co_cr_phase_region(comp: float, temp: float) -> PhaseRegionResult:
+    """Co-Cr binary (0–40 wt% Cr). Stellite, biomedical implant alloys."""
+    if not 0 <= comp <= 40:
+        raise InvalidInputError("Cr must be 0–40 wt%")
+    liquidus = 1495.0 - comp * 3.0
+    if temp >= liquidus:
+        return PhaseRegionResult("Co-Cr", comp, temp, "Liquid", ["L"])
+    if 20.0 <= comp <= 35.0 and 600.0 <= temp <= 900.0:
+        return PhaseRegionResult("Co-Cr", comp, temp,
+            "Sigma phase warning", ["sigma"],
+            "Stellite 6 (28%Cr): sigma risk at 700–900°C; avoid long-time exposure")
+    if temp < 500.0 and comp > 20.0:
+        return PhaseRegionResult("Co-Cr", comp, temp,
+            "HCP Co + Cr23C6", ["hcp_Co", "Cr23C6"],
+            "Low-temp: HCP Co phase + carbide precipitates; hard and wear resistant")
+    if comp <= 30.0 and temp >= 500.0:
+        return PhaseRegionResult("Co-Cr", comp, temp, "FCC Co (gamma)", ["gamma"],
+            "High-temperature FCC; Cr in solid solution; excellent wear and corrosion resistance")
+    return PhaseRegionResult("Co-Cr", comp, temp, "FCC + HCP Co", ["gamma", "hcp_Co"])
+
+
+def cu_sn_phase_region(comp: float, temp: float) -> PhaseRegionResult:
+    """Cu-Sn binary (0–25 wt% Sn). Tin bronze; bearing and wear alloys."""
+    if not 0 <= comp <= 25:
+        raise InvalidInputError("Sn must be 0–25 wt%")
+    liquidus = 1083.0 - comp * 12.0
+    if temp >= liquidus:
+        return PhaseRegionResult("Cu-Sn", comp, temp, "Liquid", ["L"])
+    if comp < 8.0:
+        return PhaseRegionResult("Cu-Sn", comp, temp, "Alpha (Cu solid solution)", ["alpha"],
+            "90-10 bronze (10%Sn) is alpha; good corrosion resistance and ductility")
+    if 8.0 <= comp <= 15.0:
+        return PhaseRegionResult("Cu-Sn", comp, temp, "Alpha + Delta (Cu41Sn11)", ["alpha", "delta"],
+            "Alpha+delta two-phase; harder and more wear resistant than alpha alone")
+    if comp > 15.0:
+        return PhaseRegionResult("Cu-Sn", comp, temp, "Alpha + Epsilon", ["alpha", "epsilon"],
+            "High-Sn bronze; brittle epsilon phase; used for bell metal and cymbal alloys")
+    return PhaseRegionResult("Cu-Sn", comp, temp, "Alpha", ["alpha"])
+
+
+def cu_al_phase_region(comp: float, temp: float) -> PhaseRegionResult:
+    """Cu-Al binary (0–16 wt% Al). Aluminum bronze and NAB alloys (~9% Al)."""
+    if not 0 <= comp <= 16:
+        raise InvalidInputError("Al must be 0–16 wt%")
+    liquidus = 1083.0 - comp * 20.0
+    if temp >= liquidus:
+        return PhaseRegionResult("Cu-Al", comp, temp, "Liquid", ["L"])
+    if comp > 11.0 and temp < 565.0:
+        return PhaseRegionResult("Cu-Al", comp, temp,
+            "Gamma2 WARNING (Cu9Al4)", ["gamma2"],
+            "CRITICAL: gamma2 (Cu9Al4) is brittle; avoid slow cooling >11% Al — quench to suppress")
+    if 9.0 <= comp <= 11.0:
+        return PhaseRegionResult("Cu-Al", comp, temp, "Alpha + Beta (CuAl)", ["alpha", "beta"],
+            "NAB 9%Al: alpha+kappa phases after heat treatment; excellent marine corrosion resistance")
+    if comp <= 9.0 and temp > 565.0:
+        return PhaseRegionResult("Cu-Al", comp, temp, "Beta (CuAl disordered)", ["beta"],
+            "Beta phase field; quench to retain beta or decompose to alpha+kappa")
+    if comp <= 9.0:
+        return PhaseRegionResult("Cu-Al", comp, temp, "Alpha (Cu-rich FCC)", ["alpha"],
+            "NAB: quench + temper at 650°C gives alpha+kappa; superior seawater resistance")
+    return PhaseRegionResult("Cu-Al", comp, temp, "Alpha + Beta", ["alpha", "beta"])
+
+
+def w_c_phase_region(comp: float, temp: float) -> PhaseRegionResult:
+    """W-C binary (0–8 wt% C). Cemented carbide (WC, W2C) cutting tools."""
+    if not 0 <= comp <= 8:
+        raise InvalidInputError("C must be 0–8 wt%")
+    if comp < 2.5:
+        return PhaseRegionResult("W-C", comp, temp, "W (BCC) + W2C", ["W", "W2C"],
+            "Sub-stoichiometric; tungsten metal + hemi-carbide W2C (~3 wt%C)")
+    if abs(comp - 3.0) < 0.5:
+        return PhaseRegionResult("W-C", comp, temp, "W2C (hemi-carbide)", ["W2C"],
+            "W2C stoichiometric; hexagonal; less hard than WC; used in some coatings")
+    # Check stoichiometric WC first before the mixed range
+    if abs(comp - 6.13) < 0.55:
+        if temp > 2785.0:
+            return PhaseRegionResult("W-C", comp, temp, "Liquid + WC", ["L", "WC"],
+                "WC melts at 2785°C; sintered with Co binder in cemented carbide manufacture")
+        return PhaseRegionResult("W-C", comp, temp, "WC (mono-carbide)", ["WC"],
+            "Stoichiometric WC (6.13 wt%C); hardness HV 2400; cutting tools and wear parts")
+    if 3.5 <= comp < 5.5:
+        return PhaseRegionResult("W-C", comp, temp, "W2C + WC", ["W2C", "WC"],
+            "Mixed carbide region; WC content increases with C")
+    if comp > 6.7:
+        if temp > 2600.0:
+            return PhaseRegionResult("W-C", comp, temp, "Liquid + WC", ["L", "WC"])
+        return PhaseRegionResult("W-C", comp, temp, "WC + Free carbon", ["WC", "C"],
+            "Hypereutectic; excess graphite; avoid in cemented carbide")
+    return PhaseRegionResult("W-C", comp, temp, "WC", ["WC"])
+
+
+# Dispatcher for all systems
+_SYSTEMS = {
+    "fe_c":     fe_c_phase_region,
+    "fe_cr":    fe_cr_phase_region,
+    "fe_ni":    fe_ni_phase_region,
+    "fe_mo":    fe_mo_phase_region,
+    "al_cu":    al_cu_phase_region,
+    "al_si":    al_si_phase_region,
+    "al_mg":    al_mg_phase_region,
+    "ti_al":    ti_al_phase_region,
+    "ti_v":     ti_v_phase_region,
+    "ni_cr":    ni_cr_phase_region,
+    "ni_al":    ni_al_phase_region,
+    "cu_zn":    cu_zn_phase_region,
+    "cu_ni":    cu_ni_phase_region,
+    "fe_cr_ni": fe_cr_ni_simplified,
+    "pb_sn":    pb_sn_phase_region,
+    # New systems
+    "fe_si":    fe_si_phase_region,
+    "fe_mn":    fe_mn_phase_region,
+    "fe_w":     fe_w_phase_region,
+    "fe_v":     fe_v_phase_region,
+    "al_zn":    al_zn_phase_region,
+    "mg_al":    mg_al_phase_region,
+    "ni_mo":    ni_mo_phase_region,
+    "co_cr":    co_cr_phase_region,
+    "cu_sn":    cu_sn_phase_region,
+    "cu_al":    cu_al_phase_region,
+    "w_c":      w_c_phase_region,
+}
+
+# Public mapping of supported binary systems
+BINARY_SYSTEMS: dict = _SYSTEMS
+
+
+def query_phase_diagram(system: str, composition: float,
+                        temperature_c: float) -> PhaseRegionResult:
+    """Query any supported binary phase diagram."""
+    fn = _SYSTEMS.get(system.lower())
+    if fn is None:
+        raise InvalidInputError(
+            f"Unknown system '{system}'. Available: {list(_SYSTEMS)}")
+    return fn(composition, temperature_c)
+
+
+def schaeffler_prediction(
+    Cr: float, Ni: float, Mo: float = 0, Mn: float = 0,
+    Si: float = 0, Nb: float = 0, C: float = 0, N: float = 0,
+) -> SchaefflerResult:
+    """Schaeffler constitution diagram (Hull 1973 FN regression)."""
+    # Schaeffler equivalents (1949, with N contribution)
+    cr_eq = Cr + Mo + 1.5 * Si + 0.5 * Nb
+    ni_eq = Ni + 30 * C + 30 * N + 0.5 * Mn
+
+    # Hull (1973) linear FN regression — valid for Cr_eq 17-28, Ni_eq 5-18
+    fn = max(0.0, 3.0 * (cr_eq - ni_eq) - 8.7)
+
+    if fn < 3:
+        struct = "Fully austenitic (A mode)"
+    elif fn < 20:
+        struct = f"Austenite + Ferrite ({fn:.0f} FN, AF mode)"
+    elif fn < 50:
+        struct = f"Ferrite + Austenite ({fn:.0f} FN, FA mode)"
+    else:
+        struct = f"Primarily ferritic ({fn:.0f} FN, F mode)"
+
+    notes = ""
+    if fn < 3:
+        notes = "Risk of hot cracking — consider higher-ferrite filler"
+    elif 5 <= fn <= 15:
+        notes = "Optimal range for solidification crack resistance"
+
+    return SchaefflerResult(
+        cr_eq=round(cr_eq, 2), ni_eq=round(ni_eq, 2),
+        microstructure=struct, ferrite_number=round(fn, 1), notes=notes)
